@@ -8,6 +8,10 @@ showing stale text until the prompt is queued again (cached output).
 This node keeps its last value server-side (memory + a small JSON file) and
 exposes it through /zx21/output, so the frontend widget can re-sync on
 visibility change, reconnect, window focus or page load.
+
+Storage is scoped by (workflow_id, node_id).  Prompts submitted without a
+workflow id (headless API clients) are not stored: they have no unique scope
+to sync against, so the node simply behaves like a normal display node.
 """
 
 import json
@@ -21,9 +25,28 @@ TAG = "[zx21]"
 STORE_FILE = Path(__file__).with_name("zx21_last_outputs.json")
 STORE_LIMIT = 50
 TEXT_LIMIT = 100_000
+TRUNCATION_MARKER = "...[truncated]"
+EMPTY_WORKFLOW_IDS = frozenset({
+    "",
+    "00000000-0000-0000-0000-000000000000",
+})
 
 _STORE_LOCK = threading.Lock()
 _LAST_OUTPUTS: Dict[str, Dict[str, Any]] = {}
+
+
+def _normalize_workflow_id(workflow_id: Any) -> str:
+    value = str(workflow_id or "").strip()
+    if value in EMPTY_WORKFLOW_IDS:
+        return ""
+    return value
+
+
+def _truncate_text(text: str) -> str:
+    """Apply the output size limit once, idempotently."""
+    if len(text) > TEXT_LIMIT and not text.endswith(TRUNCATION_MARKER):
+        return text[:TEXT_LIMIT] + TRUNCATION_MARKER
+    return text
 
 
 def _load_store() -> None:
@@ -33,12 +56,17 @@ def _load_store() -> None:
         data = json.loads(STORE_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return
-        for node_id, entry in data.items():
-            if isinstance(entry, dict) and isinstance(entry.get("text"), str):
-                _LAST_OUTPUTS[str(node_id)] = {
-                    "text": entry["text"],
-                    "ts": float(entry.get("ts") or 0.0),
-                }
+        for key, entry in data.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
+                continue
+            # Ignore legacy/unscoped keys (workflow part must be non-empty).
+            workflow_part, _, _node_part = str(key).partition(":")
+            if _normalize_workflow_id(workflow_part) == "":
+                continue
+            _LAST_OUTPUTS[str(key)] = {
+                "text": entry["text"],
+                "ts": float(entry.get("ts") or 0.0),
+            }
     except (OSError, ValueError, TypeError) as error:
         print(f"{TAG} could not read last outputs: {error}")
 
@@ -52,15 +80,23 @@ def _save_store_locked() -> None:
     _LAST_OUTPUTS.update(dict(recent))
 
     temporary_file = STORE_FILE.with_name(STORE_FILE.name + ".tmp")
-    temporary_file.write_text(
-        json.dumps(_LAST_OUTPUTS, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    temporary_file.replace(STORE_FILE)
+    try:
+        temporary_file.write_text(
+            json.dumps(_LAST_OUTPUTS, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        temporary_file.replace(STORE_FILE)
+    except OSError:
+        # Do not leave a temp file with private output text behind.
+        try:
+            temporary_file.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _store_key(workflow_id: str, node_id: str) -> str:
-    return f"{workflow_id or ''}:{node_id}"
+    return f"{workflow_id}:{node_id}"
 
 
 def _workflow_id_from(extra_pnginfo: Any) -> str:
@@ -70,22 +106,27 @@ def _workflow_id_from(extra_pnginfo: Any) -> str:
         return ""
     if not isinstance(workflow, dict):
         return ""
-    return str(workflow.get("id") or "")
+    return _normalize_workflow_id(workflow.get("id"))
 
 
 def record_output(node_id: str, text: str, workflow_id: str = "") -> None:
-    """Store the last rendered value for one node id (per workflow)."""
+    """Store the last rendered value for one node id (per workflow).
+
+    Prompts without a workflow id are not stored (see module docstring).
+    """
     if not node_id:
         return
-    if len(text) > TEXT_LIMIT:
-        text = text[:TEXT_LIMIT] + "...[truncated]"
+    workflow_id = _normalize_workflow_id(workflow_id)
+    if not workflow_id:
+        return
+    text = _truncate_text(text)
     key = _store_key(workflow_id, node_id)
     with _STORE_LOCK:
         _LAST_OUTPUTS[key] = {
             "text": text,
             "ts": time.time(),
             "node_id": str(node_id),
-            "workflow_id": str(workflow_id or ""),
+            "workflow_id": workflow_id,
         }
         try:
             _save_store_locked()
@@ -96,19 +137,27 @@ def record_output(node_id: str, text: str, workflow_id: str = "") -> None:
 
 def get_last_output(node_id: str, workflow_id: str = "") -> Dict[str, Any]:
     """Return the last rendered value for a node id (or text=None)."""
+    workflow_id = _normalize_workflow_id(workflow_id)
+    if not workflow_id:
+        return {
+            "node_id": str(node_id or ""),
+            "workflow_id": "",
+            "text": None,
+            "ts": 0.0,
+        }
     key = _store_key(workflow_id, node_id)
     with _STORE_LOCK:
         entry = _LAST_OUTPUTS.get(key)
     if not entry:
         return {
             "node_id": str(node_id or ""),
-            "workflow_id": str(workflow_id or ""),
+            "workflow_id": workflow_id,
             "text": None,
             "ts": 0.0,
         }
     return {
         "node_id": str(node_id),
-        "workflow_id": str(workflow_id or ""),
+        "workflow_id": workflow_id,
         "text": entry["text"],
         "ts": entry["ts"],
     }
@@ -154,7 +203,9 @@ class ZX21TextOutput:
     CATEGORY = "zx21/Output"
 
     def show(self, text=None, unique_id=None, extra_pnginfo=None):
-        value = _format_value(text)
+        # Truncate once, before both the UI payload and the stored copy, so a
+        # later sync can never replace a longer live value with a shorter one.
+        value = _truncate_text(_format_value(text))
         if unique_id:
             record_output(
                 str(unique_id),

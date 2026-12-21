@@ -240,9 +240,11 @@ def test_http_routes():
         try:
             pkg_text.record_output("7", "hello", workflow_id="wf-1")
 
-            async def _get_output(node_id, workflow_id):
-                request = types.SimpleNamespace(
-                    query={"node_id": node_id, "workflow_id": workflow_id})
+            async def _get_output(node_id, workflow_id, since=None):
+                query = {"node_id": node_id, "workflow_id": workflow_id}
+                if since is not None:
+                    query["since"] = str(since)
+                request = types.SimpleNamespace(query=query)
                 return (await routes[("GET", "/zx21/output")](request)).payload
 
             resp = asyncio.run(_get_output("7", "wf-1"))
@@ -250,6 +252,21 @@ def test_http_routes():
                   resp["text"] == "hello" and resp["workflow_id"] == "wf-1")
             missing = asyncio.run(_get_output("7", "wf-2"))
             check("output endpoint scoped by workflow", missing["text"] is None)
+
+            same = asyncio.run(_get_output("7", "wf-1", since=resp["ts"]))
+            check("unchanged text not retransmitted",
+                  same.get("unchanged") is True and "text" not in same)
+            newer = asyncio.run(_get_output("7", "wf-1", since=resp["ts"] - 1))
+            check("newer entry returned with text", newer.get("text") == "hello")
+
+            pkg_text.record_output("8", "orphan", workflow_id="")
+            check("empty workflow id is not stored",
+                  pkg_text.get_last_output("8", "")["text"] is None
+                  and ":8" not in pkg_text._LAST_OUTPUTS)
+            zero = asyncio.run(_get_output(
+                "8", "00000000-0000-0000-0000-000000000000"))
+            check("zero workflow id is treated as empty",
+                  zero["text"] is None and zero["workflow_id"] == "")
         finally:
             pkg_text.STORE_FILE = old_store
             pkg_text._LAST_OUTPUTS.clear()
@@ -334,6 +351,38 @@ def test_text_output_node():
             check("long output truncated",
                   stored.endswith("...[truncated]")
                   and len(stored) == text_output.TEXT_LIMIT + len("...[truncated]"))
+
+            # show() must apply the limit once, so the UI value and the stored
+            # value are identical (a later sync cannot shrink the live text).
+            shown = node.show(
+                text=big, unique_id="5",
+                extra_pnginfo={"workflow": {"id": "wf-1"}},
+            )["ui"]["text"][0]
+            stored_shown = text_output.get_last_output("5", "wf-1")["text"]
+            check("ui and store use the same truncated text",
+                  shown == stored_shown and shown.endswith("...[truncated]"))
+            check("truncation is idempotent",
+                  text_output._truncate_text(shown) == shown)
+
+            # Missing/zero workflow id: no durable storage.
+            node.show(text="api-run", unique_id="6", extra_pnginfo=None)
+            check("missing workflow id not stored",
+                  text_output.get_last_output("6", "")["text"] is None)
+            node.show(
+                text="api-run", unique_id="7",
+                extra_pnginfo={"workflow": {
+                    "id": "00000000-0000-0000-0000-000000000000"}},
+            )
+            check("zero workflow id not stored",
+                  text_output.get_last_output("7", "")["text"] is None)
+
+            # Failed replace must not leave a .tmp file behind.
+            blocked = Path(tmp) / "blocked"
+            blocked.mkdir()
+            text_output.STORE_FILE = blocked
+            text_output.record_output("9", "private text", "wf-1")
+            leftover = Path(str(blocked) + ".tmp")
+            check("tmp file cleaned on failure", not leftover.exists())
         finally:
             text_output.STORE_FILE = old_store
             text_output._LAST_OUTPUTS.clear()

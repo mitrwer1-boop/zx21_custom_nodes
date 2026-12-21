@@ -77,7 +77,10 @@ function bumpSeq(node) {
 
 function currentWorkflowId() {
     try {
-        return String(app.graph?.id ?? app.graph?.serialize?.().id ?? "");
+        const id = String(app.graph?.id ?? app.graph?.serialize?.().id ?? "");
+        // Headless/unsaved workflows without a real id have no durable scope.
+        if (!id || id === "00000000-0000-0000-0000-000000000000") return "";
+        return id;
     } catch {
         return "";
     }
@@ -87,19 +90,27 @@ async function syncNode(node) {
     if (!isTextOutput(node)) return;
     const nodeId = node.id;
     if (nodeId === undefined || nodeId === null) return;
+    const workflowId = currentWorkflowId();
+    if (!workflowId) return; // no durable scope (e.g. headless API prompt)
 
     const seq = bumpSeq(node);
-    const workflowId = currentWorkflowId();
+    const since = Number(node._zx21_last_ts ?? 0) || 0;
     try {
         const res = await fetch(
             `/zx21/output?node_id=${encodeURIComponent(String(nodeId))}` +
-            `&workflow_id=${encodeURIComponent(workflowId)}`,
+            `&workflow_id=${encodeURIComponent(workflowId)}` +
+            `&since=${encodeURIComponent(String(since))}`,
             { cache: "no-store" },
         );
         if (!res.ok) return;
         const data = await res.json();
         if (node._zx21_seq !== seq) return; // superseded meanwhile
+        if (data?.unchanged) {
+            if (typeof data.ts === "number") node._zx21_last_ts = data.ts;
+            return;
+        }
         if (typeof data?.text === "string") {
+            if (typeof data.ts === "number") node._zx21_last_ts = data.ts;
             setText(node, data.text);
         }
     } catch (err) {
@@ -126,7 +137,12 @@ try {
 } catch (err) {
     console.warn(`${TAG} text output: could not hook socket reconnect`, err);
 }
-setInterval(syncAll, SYNC_INTERVAL_MS);
+// Periodic fallback only while the tab is visible; returning to the tab
+// triggers an immediate sync above.  Unchanged text is not retransmitted
+// (`since` + the tiny `unchanged` answer).
+setInterval(() => {
+    if (!document.hidden) syncAll();
+}, SYNC_INTERVAL_MS);
 
 app.registerExtension({
     name: "zx21.textOutput",
@@ -171,6 +187,8 @@ app.registerExtension({
     async nodeCreated(node) {
         if (!isTextOutput(node)) return;
         ensureWidget(node);
+        node._zx21Sync = () => syncNode(node);
+        node._zx21_last_ts = 0;
         // afterConfigureGraph re-syncs with the restored node ids; this
         // covers nodes dropped in manually.
         setTimeout(() => syncNode(node), 0);
@@ -180,6 +198,8 @@ app.registerExtension({
         for (const node of app.graph?._nodes ?? []) {
             if (!isTextOutput(node)) continue;
             ensureWidget(node);
+            node._zx21Sync = () => syncNode(node);
+            node._zx21_last_ts = 0;
             syncNode(node);
         }
     },

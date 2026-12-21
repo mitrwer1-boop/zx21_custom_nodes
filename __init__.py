@@ -84,13 +84,28 @@ try:
     async def zx21_output(request):
         """Last rendered value of a zx21 Text Output node.
 
-        Query: node_id=...&workflow_id=...
+        Query: node_id=...&workflow_id=...[&since=<timestamp>]
         Lets the frontend restore/refresh the text when the WebSocket
         `executed` event was lost (hidden tab, reconnect, page reload).
+        `since` avoids resending unchanged text: if the stored entry is not
+        newer, a tiny {"unchanged": true} answer is returned instead.
         """
         node_id = str(request.query.get("node_id", ""))
         workflow_id = str(request.query.get("workflow_id", ""))
-        return web.json_response(get_last_output(node_id, workflow_id))
+        try:
+            since = float(request.query.get("since", "0") or 0.0)
+        except (TypeError, ValueError):
+            since = 0.0
+
+        entry = get_last_output(node_id, workflow_id)
+        if entry["text"] is not None and since > 0 and entry["ts"] <= since:
+            return web.json_response({
+                "node_id": entry["node_id"],
+                "workflow_id": entry["workflow_id"],
+                "unchanged": True,
+                "ts": entry["ts"],
+            })
+        return web.json_response(entry)
 
     try:  # legacy history endpoint only exists when legacy is installed
         from .legacy.nodes.prompt_history import (

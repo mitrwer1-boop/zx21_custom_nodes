@@ -33,9 +33,12 @@ finishes, the `executed` event can be missed and display nodes (Display Any,
 Show Text, …) keep showing stale text until a cached re-run. **zx21 Text
 Output** stores its last value per workflow/node on the server (memory + a
 small JSON file) and the frontend re-syncs it on visibility change, window
-focus, socket reconnect, page load and periodically (every 4 s). It also
-shows the saved value after a page/server reload. Right-click → «🔄 Sync last
-output» forces a re-sync.
+focus, socket reconnect, page load and periodically (every 4 s while the tab
+is visible; unchanged text is not retransmitted). It also shows the saved
+value after a page/server reload. Right-click → «🔄 Sync last output» forces a
+re-sync. Durable storage is scoped by workflow id; prompts submitted without a
+workflow id (headless API clients) are not stored and the node behaves like a
+plain display node.
 
 ## System prompts
 
@@ -51,6 +54,10 @@ drop the `.txt` files into `nodes/prompts/`.
 - History files (`nodes/openai_compatible_history.txt`) and the durable output
   store (`nodes/zx21_last_outputs.json`) are local only and git-ignored.
 - Server endpoints: `GET /zx21/history`, `GET /zx21/output`, `POST /zx21/models`.
+- These `/zx21/*` endpoints have no authentication of their own (same as the
+  ComfyUI core API). Anyone who can reach the ComfyUI API can read the saved
+  prompt history and output text — do not expose ComfyUI to untrusted
+  networks without a reverse proxy / auth in front.
 
 ## License
 
