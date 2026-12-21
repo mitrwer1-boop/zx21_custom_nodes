@@ -1,5 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { ComfyWidgets } from "../../../scripts/widgets.js";
+import { api } from "../../../scripts/api.js";
 
 console.log("[zx21] display extension loaded");
 
@@ -61,7 +62,7 @@ async function refreshViewers() {
     const history = await fetchHistory();
     if (history === null) return;
 
-    for (const node of app.graph._nodes) {
+    for (const node of app.graph?._nodes ?? []) {
         if (!isViewer(node)) continue;
 
         const widget = node.widgets?.find((w) => w.name === "history_preview");
@@ -71,8 +72,30 @@ async function refreshViewers() {
         widget.value = formatHistory(history, entry);
         node._llm_history_cache = widget.value;
     }
-    app.graph.setDirtyCanvas(true, false);
+    app.graph?.setDirtyCanvas?.(true, false);
 }
+
+function hasViewers() {
+    return (app.graph?._nodes ?? []).some(isViewer);
+}
+
+function refreshViewersIfAny() {
+    if (hasViewers()) refreshViewers();
+}
+
+// Self-healing refresh: a hidden tab / dropped socket may miss the loader's
+// `executed` event that normally refreshes history viewers.
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshViewersIfAny();
+});
+window.addEventListener("focus", refreshViewersIfAny);
+window.addEventListener("pageshow", refreshViewersIfAny);
+try {
+    api.addEventListener("reconnected", refreshViewersIfAny);
+} catch (err) {
+    console.warn("[zx21] could not hook socket reconnect", err);
+}
+setInterval(refreshViewersIfAny, 5000);
 
 // comfyClass is not set yet when nodes are being added, so also match on
 // the litegraph type, which always exists on a node instance.

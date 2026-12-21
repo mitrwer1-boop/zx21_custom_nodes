@@ -6,6 +6,7 @@ Image tests are skipped when numpy/Pillow are not installed.
 import base64
 import io
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from nodes.api_client import _normalize_url, _parse_retry_after
 from nodes.openai_compatible import OpenAICompatibleLoader as Loader
 from nodes.prompt_history import PromptHistoryViewer
+import nodes.text_output as text_output
 
 CHECKS = 0
 
@@ -190,7 +192,8 @@ def test_http_routes():
     sys.modules["zx21_custom_nodes"] = pkg
     spec.loader.exec_module(pkg)
 
-    expected = {("GET", "/zx21/history"), ("POST", "/zx21/models")}
+    expected = {("GET", "/zx21/history"), ("GET", "/zx21/output"),
+                ("POST", "/zx21/models")}
     if (ROOT / "legacy").is_dir():  # optional local-only subpackage
         expected.add(("GET", "/zx21/legacy/history"))
     check("routes registered", set(routes) == expected, f"got {sorted(routes)}")
@@ -227,6 +230,29 @@ def test_http_routes():
 
     history = asyncio.run(routes[("GET", "/zx21/history")](None))
     check("history endpoint returns list", isinstance(history.payload, list))
+
+    # durable text output endpoint (workflow-scoped store)
+    pkg_text = sys.modules["zx21_custom_nodes.nodes.text_output"]
+    pkg_text._LAST_OUTPUTS.clear()
+    old_store = pkg_text.STORE_FILE
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg_text.STORE_FILE = Path(tmp) / "outputs.json"
+        try:
+            pkg_text.record_output("7", "hello", workflow_id="wf-1")
+
+            async def _get_output(node_id, workflow_id):
+                request = types.SimpleNamespace(
+                    query={"node_id": node_id, "workflow_id": workflow_id})
+                return (await routes[("GET", "/zx21/output")](request)).payload
+
+            resp = asyncio.run(_get_output("7", "wf-1"))
+            check("output endpoint returns saved text",
+                  resp["text"] == "hello" and resp["workflow_id"] == "wf-1")
+            missing = asyncio.run(_get_output("7", "wf-2"))
+            check("output endpoint scoped by workflow", missing["text"] is None)
+        finally:
+            pkg_text.STORE_FILE = old_store
+            pkg_text._LAST_OUTPUTS.clear()
 
     # cache hygiene: bounded size, fingerprinted keys, expired entries purged
     pkg.LLMModelSelector.fetch_models = staticmethod(
@@ -274,6 +300,45 @@ def test_history_saves_without_reasoning():
           and data[-1]["prompt"].endswith("...[truncated]"))
 
 
+def test_text_output_node():
+    check("format None", text_output._format_value(None) == "None")
+    check("format str", text_output._format_value("hello") == "hello")
+    check("format int", text_output._format_value(42) == "42")
+    check("format bool", text_output._format_value(True) == "True")
+    check("format dict", text_output._format_value({"a": "б"}) == '{"a": "б"}')
+
+    node = text_output.ZX21TextOutput()
+    text_output._LAST_OUTPUTS.clear()
+    old_store = text_output.STORE_FILE
+    with tempfile.TemporaryDirectory() as tmp:
+        text_output.STORE_FILE = Path(tmp) / "outputs.json"
+        try:
+            out = node.show(
+                text="hello", unique_id="3",
+                extra_pnginfo={"workflow": {"id": "wf-1"}},
+            )
+            check("show returns ui text", out == {"ui": {"text": ["hello"]}})
+            check("store keyed by workflow+node",
+                  text_output.get_last_output("3", "wf-1")["text"] == "hello")
+            check("other workflow isolated",
+                  text_output.get_last_output("3", "wf-2")["text"] is None)
+
+            text_output._LAST_OUTPUTS.clear()
+            text_output._load_store()
+            check("store persisted on disk",
+                  text_output.get_last_output("3", "wf-1")["text"] == "hello")
+
+            big = "x" * (text_output.TEXT_LIMIT + 5)
+            text_output.record_output("4", big, "wf-1")
+            stored = text_output.get_last_output("4", "wf-1")["text"]
+            check("long output truncated",
+                  stored.endswith("...[truncated]")
+                  and len(stored) == text_output.TEXT_LIMIT + len("...[truncated]"))
+        finally:
+            text_output.STORE_FILE = old_store
+            text_output._LAST_OUTPUTS.clear()
+
+
 if __name__ == "__main__":
     test_reasoning_extraction()
     test_history_clamp()
@@ -283,4 +348,5 @@ if __name__ == "__main__":
     test_image_encoding()
     test_http_routes()
     test_history_saves_without_reasoning()
+    test_text_output_node()
     print(f"\nall {CHECKS} checks passed")

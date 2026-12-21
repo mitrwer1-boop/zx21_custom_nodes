@@ -4,6 +4,7 @@ Active nodes (nanoGPT standard output):
     OpenAICompatibleLoader   "LLM API Adapter"          text + vision + reasoning
     LLMModelSelector         "LLM Model Selector"       model list from the API
     PromptHistoryViewer      "Prompt History Viewer"
+    ZX21TextOutput           "zx21 Text Output"         durable text display
 
 An optional, non-published `legacy/` subpackage (frozen pre-nanoGPT adapter
 for a special-format DeepSeek proxy) is picked up automatically when the
@@ -30,11 +31,18 @@ from .nodes.prompt_history import (
     NODE_CLASS_MAPPINGS as _HISTORY_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as _HISTORY_DISPLAY,
 )
+from .nodes.text_output import (
+    NODE_CLASS_MAPPINGS as _TEXT_OUTPUT_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as _TEXT_OUTPUT_DISPLAY,
+    get_last_output,
+)
 
 NODE_CLASS_MAPPINGS.update(_HISTORY_MAPPINGS)
 NODE_DISPLAY_NAME_MAPPINGS.update(_HISTORY_DISPLAY)
 NODE_CLASS_MAPPINGS.update(_SELECTOR_MAPPINGS)
 NODE_DISPLAY_NAME_MAPPINGS.update(_SELECTOR_DISPLAY)
+NODE_CLASS_MAPPINGS.update(_TEXT_OUTPUT_MAPPINGS)
+NODE_DISPLAY_NAME_MAPPINGS.update(_TEXT_OUTPUT_DISPLAY)
 
 try:  # optional local-only legacy nodes
     from .legacy.nodes.openai_compatible import (
@@ -71,6 +79,18 @@ try:
     @PromptServer.instance.routes.get("/zx21/history")
     async def zx21_history(_request):
         return web.json_response(_load_history())
+
+    @PromptServer.instance.routes.get("/zx21/output")
+    async def zx21_output(request):
+        """Last rendered value of a zx21 Text Output node.
+
+        Query: node_id=...&workflow_id=...
+        Lets the frontend restore/refresh the text when the WebSocket
+        `executed` event was lost (hidden tab, reconnect, page reload).
+        """
+        node_id = str(request.query.get("node_id", ""))
+        workflow_id = str(request.query.get("workflow_id", ""))
+        return web.json_response(get_last_output(node_id, workflow_id))
 
     try:  # legacy history endpoint only exists when legacy is installed
         from .legacy.nodes.prompt_history import (

@@ -11,6 +11,7 @@ chat-completions output) but working with any OpenAI-compatible API.
 | **LLM API Adapter** (`OpenAICompatibleLoader`) | Chat completion with two outputs: `response` + `reasoning`. Optional `image` input (ComfyUI IMAGE, up to 8 frames, auto-JPEG ≤1024px) for multimodal models. `thinking` sends `reasoning_effort`. Persistent prompt/response history (5 entries). |
 | **LLM Model Selector** (`LLMModelSelector`) | Dropdown filled from `<base_url>/models`. Output plugs into the adapter's `model` field (widgets and input sockets co-exist — no conversion needed). Right-click → «🔄 Refresh model list». |
 | **Prompt History Viewer** (`PromptHistoryViewer`) | Shows the saved prompt/response entries. |
+| **zx21 Text Output** (`ZX21TextOutput`) | Durable text display for any output: keeps its last value server-side and re-syncs on tab return, reconnect and page reload, so results are not lost when the browser tab was hidden while the prompt finished. |
 
 ## Setup
 
@@ -24,6 +25,18 @@ model's trace arrives in `message.reasoning`. It is returned through the
 `reasoning` output; the token readout under the node shows the reasoning token
 count.
 
+### Displaying results reliably
+
+ComfyUI pushes node results over a WebSocket tied to the submitting tab. If
+the tab is hidden, discarded or the socket reconnects while a long LLM call
+finishes, the `executed` event can be missed and display nodes (Display Any,
+Show Text, …) keep showing stale text until a cached re-run. **zx21 Text
+Output** stores its last value per workflow/node on the server (memory + a
+small JSON file) and the frontend re-syncs it on visibility change, window
+focus, socket reconnect, page load and periodically (every 4 s). It also
+shows the saved value after a page/server reload. Right-click → «🔄 Sync last
+output» forces a re-sync.
+
 ## System prompts
 
 The adapter reads presets from `nodes/prompts/*.txt` (created with four
@@ -35,8 +48,9 @@ drop the `.txt` files into `nodes/prompts/`.
 ## Notes
 
 - Vision requires a multimodal model (e.g. `deepseek/deepseek-v4.1-flash`).
-- History files (`nodes/openai_compatible_history.txt`) are local only and git-ignored.
-- Server endpoints: `GET /zx21/history`, `POST /zx21/models`.
+- History files (`nodes/openai_compatible_history.txt`) and the durable output
+  store (`nodes/zx21_last_outputs.json`) are local only and git-ignored.
+- Server endpoints: `GET /zx21/history`, `GET /zx21/output`, `POST /zx21/models`.
 
 ## License
 

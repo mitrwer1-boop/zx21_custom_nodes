@@ -5,6 +5,7 @@ Thumbs.db
 
 # local user data - not for publication
 nodes/openai_compatible_history.txt
+nodes/zx21_last_outputs.json
 nodes/prompts/
 
 # optional local-only frozen adapter
