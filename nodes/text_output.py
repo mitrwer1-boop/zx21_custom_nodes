@@ -33,6 +33,7 @@ EMPTY_WORKFLOW_IDS = frozenset({
 
 _STORE_LOCK = threading.Lock()
 _LAST_OUTPUTS: Dict[str, Dict[str, Any]] = {}
+_REVISION_COUNTER = 0
 
 
 def _normalize_workflow_id(workflow_id: Any) -> str:
@@ -50,6 +51,7 @@ def _truncate_text(text: str) -> str:
 
 
 def _load_store() -> None:
+    global _REVISION_COUNTER
     try:
         if not STORE_FILE.exists():
             return
@@ -63,10 +65,13 @@ def _load_store() -> None:
             workflow_part, _, _node_part = str(key).partition(":")
             if _normalize_workflow_id(workflow_part) == "":
                 continue
+            revision = int(entry.get("revision") or 0)
             _LAST_OUTPUTS[str(key)] = {
                 "text": entry["text"],
                 "ts": float(entry.get("ts") or 0.0),
+                "revision": revision,
             }
+            _REVISION_COUNTER = max(_REVISION_COUNTER, revision)
     except (OSError, ValueError, TypeError) as error:
         print(f"{TAG} could not read last outputs: {error}")
 
@@ -81,12 +86,14 @@ def _save_store_locked() -> None:
 
     temporary_file = STORE_FILE.with_name(STORE_FILE.name + ".tmp")
     try:
+        # ensure_ascii=True escapes lone surrogates / non-UTF-8-safe strings,
+        # so writing the file can never fail with UnicodeEncodeError.
         temporary_file.write_text(
-            json.dumps(_LAST_OUTPUTS, ensure_ascii=False),
+            json.dumps(_LAST_OUTPUTS, ensure_ascii=True),
             encoding="utf-8",
         )
         temporary_file.replace(STORE_FILE)
-    except OSError:
+    except Exception:
         # Do not leave a temp file with private output text behind.
         try:
             temporary_file.unlink()
@@ -113,7 +120,10 @@ def record_output(node_id: str, text: str, workflow_id: str = "") -> None:
     """Store the last rendered value for one node id (per workflow).
 
     Prompts without a workflow id are not stored (see module docstring).
+    `revision` is a globally monotonic version used for change detection;
+    `ts` is informational only (wall clock can repeat or go backwards).
     """
+    global _REVISION_COUNTER
     if not node_id:
         return
     workflow_id = _normalize_workflow_id(workflow_id)
@@ -122,16 +132,19 @@ def record_output(node_id: str, text: str, workflow_id: str = "") -> None:
     text = _truncate_text(text)
     key = _store_key(workflow_id, node_id)
     with _STORE_LOCK:
+        _REVISION_COUNTER += 1
         _LAST_OUTPUTS[key] = {
             "text": text,
             "ts": time.time(),
+            "revision": _REVISION_COUNTER,
             "node_id": str(node_id),
             "workflow_id": workflow_id,
         }
         try:
             _save_store_locked()
-        except OSError as error:
-            # Persisting is best-effort; the in-memory copy still works.
+        except Exception as error:
+            # Persisting is best-effort; the in-memory copy still works and
+            # the node execution must not fail because of a store problem.
             print(f"{TAG} could not save last output: {error}")
 
 
@@ -144,6 +157,7 @@ def get_last_output(node_id: str, workflow_id: str = "") -> Dict[str, Any]:
             "workflow_id": "",
             "text": None,
             "ts": 0.0,
+            "revision": 0,
         }
     key = _store_key(workflow_id, node_id)
     with _STORE_LOCK:
@@ -154,12 +168,14 @@ def get_last_output(node_id: str, workflow_id: str = "") -> Dict[str, Any]:
             "workflow_id": workflow_id,
             "text": None,
             "ts": 0.0,
+            "revision": 0,
         }
     return {
         "node_id": str(node_id),
         "workflow_id": workflow_id,
         "text": entry["text"],
         "ts": entry["ts"],
+        "revision": int(entry.get("revision") or 0),
     }
 
 

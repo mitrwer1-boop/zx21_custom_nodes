@@ -240,24 +240,54 @@ def test_http_routes():
         try:
             pkg_text.record_output("7", "hello", workflow_id="wf-1")
 
-            async def _get_output(node_id, workflow_id, since=None):
+            async def _get_output(node_id, workflow_id, since=None,
+                                  since_rev=None):
                 query = {"node_id": node_id, "workflow_id": workflow_id}
                 if since is not None:
                     query["since"] = str(since)
+                if since_rev is not None:
+                    query["since_rev"] = str(since_rev)
                 request = types.SimpleNamespace(query=query)
                 return (await routes[("GET", "/zx21/output")](request)).payload
 
             resp = asyncio.run(_get_output("7", "wf-1"))
             check("output endpoint returns saved text",
                   resp["text"] == "hello" and resp["workflow_id"] == "wf-1")
+            check("output endpoint returns revision",
+                  isinstance(resp["revision"], int) and resp["revision"] > 0)
             missing = asyncio.run(_get_output("7", "wf-2"))
             check("output endpoint scoped by workflow", missing["text"] is None)
 
-            same = asyncio.run(_get_output("7", "wf-1", since=resp["ts"]))
-            check("unchanged text not retransmitted",
+            same = asyncio.run(_get_output(
+                "7", "wf-1", since_rev=resp["revision"]))
+            check("unchanged revision not retransmitted",
                   same.get("unchanged") is True and "text" not in same)
-            newer = asyncio.run(_get_output("7", "wf-1", since=resp["ts"] - 1))
-            check("newer entry returned with text", newer.get("text") == "hello")
+            newer = asyncio.run(_get_output(
+                "7", "wf-1", since_rev=resp["revision"] - 1))
+            check("newer revision returned with text", newer.get("text") == "hello")
+
+            # Legacy timestamp-based `since` still works for older JS builds.
+            legacy = asyncio.run(_get_output("7", "wf-1", since=resp["ts"]))
+            check("legacy ts since still supported",
+                  legacy.get("unchanged") is True)
+
+            # Two updates within the same clock tick must still be detected.
+            orig_time = pkg_text.time.time
+            pkg_text.time.time = lambda: 1000.0
+            try:
+                pkg_text.record_output("6", "first", workflow_id="wf-1")
+                first = asyncio.run(_get_output("6", "wf-1"))
+                pkg_text.record_output("6", "second", workflow_id="wf-1")
+                second = asyncio.run(_get_output("6", "wf-1"))
+                same_tick = asyncio.run(_get_output(
+                    "6", "wf-1", since_rev=first["revision"]))
+            finally:
+                pkg_text.time.time = orig_time
+            check("revision increases on same timestamp",
+                  second["revision"] > first["revision"])
+            check("update in same clock tick is not suppressed",
+                  same_tick.get("text") == "second"
+                  and same_tick.get("unchanged") is not True)
 
             pkg_text.record_output("8", "orphan", workflow_id="")
             check("empty workflow id is not stored",
@@ -375,6 +405,18 @@ def test_text_output_node():
             )
             check("zero workflow id not stored",
                   text_output.get_last_output("7", "")["text"] is None)
+
+            # Lone surrogate: must not crash or leave a .tmp file behind.
+            bad = "bad" + chr(0xD800)
+            text_output.record_output("1", bad, "wf-1")
+            stored_bad = text_output.get_last_output("1", "wf-1")["text"]
+            check("lone surrogate saved without error", stored_bad == bad)
+            leftover_tmp = Path(str(text_output.STORE_FILE) + ".tmp")
+            check("no tmp left after surrogate write", not leftover_tmp.exists())
+            text_output._LAST_OUTPUTS.clear()
+            text_output._load_store()
+            check("surrogate survives reload",
+                  text_output.get_last_output("1", "wf-1")["text"] == bad)
 
             # Failed replace must not leave a .tmp file behind.
             blocked = Path(tmp) / "blocked"

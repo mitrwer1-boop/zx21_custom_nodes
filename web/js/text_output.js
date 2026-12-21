@@ -94,23 +94,33 @@ async function syncNode(node) {
     if (!workflowId) return; // no durable scope (e.g. headless API prompt)
 
     const seq = bumpSeq(node);
-    const since = Number(node._zx21_last_ts ?? 0) || 0;
+    // Revision is monotonic on the server (wall clock can repeat/rewind).
+    const revision = Number.isFinite(node._zx21_revision)
+        ? node._zx21_revision
+        : null;
+    const sinceParam = revision === null
+        ? ""
+        : `&since_rev=${encodeURIComponent(String(revision))}`;
     try {
         const res = await fetch(
             `/zx21/output?node_id=${encodeURIComponent(String(nodeId))}` +
             `&workflow_id=${encodeURIComponent(workflowId)}` +
-            `&since=${encodeURIComponent(String(since))}`,
+            sinceParam,
             { cache: "no-store" },
         );
         if (!res.ok) return;
         const data = await res.json();
         if (node._zx21_seq !== seq) return; // superseded meanwhile
         if (data?.unchanged) {
-            if (typeof data.ts === "number") node._zx21_last_ts = data.ts;
+            if (typeof data.revision === "number") {
+                node._zx21_revision = data.revision;
+            }
             return;
         }
         if (typeof data?.text === "string") {
-            if (typeof data.ts === "number") node._zx21_last_ts = data.ts;
+            if (typeof data.revision === "number") {
+                node._zx21_revision = data.revision;
+            }
             setText(node, data.text);
         }
     } catch (err) {
@@ -188,7 +198,7 @@ app.registerExtension({
         if (!isTextOutput(node)) return;
         ensureWidget(node);
         node._zx21Sync = () => syncNode(node);
-        node._zx21_last_ts = 0;
+        node._zx21_revision = null;
         // afterConfigureGraph re-syncs with the restored node ids; this
         // covers nodes dropped in manually.
         setTimeout(() => syncNode(node), 0);
@@ -199,7 +209,7 @@ app.registerExtension({
             if (!isTextOutput(node)) continue;
             ensureWidget(node);
             node._zx21Sync = () => syncNode(node);
-            node._zx21_last_ts = 0;
+            node._zx21_revision = null;
             syncNode(node);
         }
     },

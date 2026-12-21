@@ -84,26 +84,44 @@ try:
     async def zx21_output(request):
         """Last rendered value of a zx21 Text Output node.
 
-        Query: node_id=...&workflow_id=...[&since=<timestamp>]
+        Query: node_id=...&workflow_id=...[&since_rev=<revision>][&since=<ts>]
         Lets the frontend restore/refresh the text when the WebSocket
         `executed` event was lost (hidden tab, reconnect, page reload).
-        `since` avoids resending unchanged text: if the stored entry is not
-        newer, a tiny {"unchanged": true} answer is returned instead.
+        `since_rev` (monotonic revision, preferred) or the legacy `since`
+        (wall-clock timestamp) avoids resending unchanged text: a tiny
+        {"unchanged": true} answer is returned instead.
         """
         node_id = str(request.query.get("node_id", ""))
         workflow_id = str(request.query.get("workflow_id", ""))
-        try:
-            since = float(request.query.get("since", "0") or 0.0)
-        except (TypeError, ValueError):
-            since = 0.0
-
         entry = get_last_output(node_id, workflow_id)
-        if entry["text"] is not None and since > 0 and entry["ts"] <= since:
+
+        since_rev_raw = request.query.get("since_rev")
+        since_ts_raw = request.query.get("since")
+
+        unchanged = False
+        if entry["text"] is not None:
+            if since_rev_raw is not None:
+                try:
+                    since_rev = int(float(since_rev_raw))
+                except (TypeError, ValueError):
+                    since_rev = -1
+                if since_rev >= 0 and entry["revision"] <= since_rev:
+                    unchanged = True
+            elif since_ts_raw is not None:
+                try:
+                    since_ts = float(since_ts_raw or 0.0)
+                except (TypeError, ValueError):
+                    since_ts = 0.0
+                if since_ts > 0 and entry["ts"] <= since_ts:
+                    unchanged = True
+
+        if unchanged:
             return web.json_response({
                 "node_id": entry["node_id"],
                 "workflow_id": entry["workflow_id"],
                 "unchanged": True,
                 "ts": entry["ts"],
+                "revision": entry["revision"],
             })
         return web.json_response(entry)
 
