@@ -1,6 +1,7 @@
 """Model selector node: picks a model id from the provider's /models list."""
 
 import hashlib
+import threading
 from typing import Any, Dict, List, Tuple
 
 try:
@@ -17,10 +18,12 @@ FALLBACK_MODELS = [
     "deepseek/deepseek-v4-flash-latest",
 ]
 
-# base_url -> model ids, filled by the /zx21/models endpoint.
+# (base_url, account fingerprint) -> model ids, filled by the /zx21/models endpoint.
 # INPUT_TYPES reads this cache, so ComfyUI's server-side "value not in list"
-# validation accepts anything the frontend has fetched at least once.
-_MODEL_LISTS: Dict[str, List[str]] = {}
+# validation accepts options from recently used providers.
+_OPTIONS_LOCK = threading.Lock()
+_MODEL_LIST_LIMIT = 32
+_MODEL_LISTS: Dict[Tuple[str, str], List[str]] = {}
 
 
 def key_fingerprint(api_key: str) -> str:
@@ -32,22 +35,27 @@ def key_fingerprint(api_key: str) -> str:
     return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
 
 
-def record_models(base_url: str, models: List[str]) -> None:
+def record_models(base_url: str, models: List[str], fingerprint: str = "") -> None:
     """Store the ids returned for one base_url (used by INPUT_TYPES)."""
     base_url = (base_url or "").strip().rstrip("/")
     if not base_url or not models:
         return
-    _MODEL_LISTS[base_url] = list(models)
+    with _OPTIONS_LOCK:
+        key = (base_url, fingerprint)
+        _MODEL_LISTS.pop(key, None)
+        _MODEL_LISTS[key] = list(models)
+        if len(_MODEL_LISTS) > _MODEL_LIST_LIMIT:
+            del _MODEL_LISTS[next(iter(_MODEL_LISTS))]
 
 
 def all_model_options() -> List[str]:
-    """Union of everything fetched so far, plus the fallback defaults."""
-    merged: List[str] = list(FALLBACK_MODELS)
-    for models in _MODEL_LISTS.values():
-        for name in models:
-            if name not in merged:
-                merged.append(name)
-    return merged
+    """Deduplicate in insertion order, retaining defaults first."""
+    with _OPTIONS_LOCK:
+        lists = tuple(_MODEL_LISTS.values())
+    merged = dict.fromkeys(FALLBACK_MODELS)
+    for models in lists:
+        merged.update(dict.fromkeys(models))
+    return list(merged)
 
 
 class LLMModelSelector:

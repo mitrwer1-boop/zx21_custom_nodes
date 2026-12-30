@@ -9,7 +9,7 @@ const NODE_TYPE = "ZX21TextOutput";
 const WIDGET_NAME = "text_preview";
 // Local endpoint; cheap, and makes the display self-healing even if the
 // WebSocket `executed` event was lost while the tab was hidden/asleep.
-const SYNC_INTERVAL_MS = 4000;
+const SYNC_INTERVAL_MS = 15000;
 
 function isTextOutput(node) {
     return node?.type === NODE_TYPE || node?.comfyClass === NODE_TYPE;
@@ -86,57 +86,60 @@ function currentWorkflowId() {
     }
 }
 
-async function syncNode(node) {
-    if (!isTextOutput(node)) return;
-    const nodeId = node.id;
-    if (nodeId === undefined || nodeId === null) return;
-    const workflowId = currentWorkflowId();
-    if (!workflowId) return; // no durable scope (e.g. headless API prompt)
+// Coalesce graph setup, focus and reconnect events in the same frame.
+const pending = new Set();
+let scheduled = false;
 
-    const seq = bumpSeq(node);
-    // Revision is monotonic on the server (wall clock can repeat/rewind).
-    const revision = Number.isFinite(node._zx21_revision)
-        ? node._zx21_revision
-        : null;
-    const sinceParam = revision === null
-        ? ""
-        : `&since_rev=${encodeURIComponent(String(revision))}`;
+function syncNode(node) {
+    if (!isTextOutput(node) || node.id == null) return;
+    pending.add(node);
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(() => {
+        scheduled = false;
+        const workflowId = currentWorkflowId();
+        const active = new Set(app.graph?._nodes ?? []);
+        const nodes = [...pending].filter(n => active.has(n));
+        pending.clear();
+        if (!workflowId) return;
+        for (let i = 0; i < nodes.length; i += 256) {
+            syncBatch(workflowId, nodes.slice(i, i + 256));
+        }
+    }, 30);
+}
+
+async function syncBatch(workflowId, nodes) {
+    const targets = nodes.map(node => ({
+        node, id: String(node.id), seq: bumpSeq(node),
+    }));
+    const revisions = Object.fromEntries(targets.map(({ node, id }) =>
+        [id, node._zx21_revision ?? null]));
     try {
-        const res = await fetch(
-            `/zx21/output?node_id=${encodeURIComponent(String(nodeId))}` +
-            `&workflow_id=${encodeURIComponent(workflowId)}` +
-            sinceParam,
-            { cache: "no-store" },
-        );
+        const res = await fetch("/zx21/outputs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ workflow_id: workflowId, nodes: revisions }),
+            cache: "no-store",
+        });
         if (!res.ok) return;
-        const data = await res.json();
-        if (node._zx21_seq !== seq) return; // superseded meanwhile
-        if (data?.unchanged) {
-            if (typeof data.revision === "number") {
-                node._zx21_revision = data.revision;
-            }
-            return;
+        const { outputs } = await res.json();
+        if (workflowId !== currentWorkflowId()) return;
+        for (const { node, id, seq } of targets) {
+            if (node._zx21_seq !== seq || String(node.id) !== id) continue;
+            const entry = outputs?.[id];
+            if (typeof entry?.text !== "string") continue;
+            node._zx21_revision = entry.revision;
+            setText(node, entry.text);
         }
-        if (typeof data?.text === "string") {
-            if (typeof data.revision === "number") {
-                node._zx21_revision = data.revision;
-            }
-            setText(node, data.text);
-        }
-    } catch (err) {
-        // Local server unavailable momentarily; the next tick retries.
+    } catch {
+        // The next visible tick retries after a disconnect.
     }
 }
 
 function syncAll() {
-    try {
-        for (const node of app.graph?._nodes ?? []) {
-            if (isTextOutput(node)) syncNode(node);
-        }
-    } catch { /* graph not ready yet */ }
+    for (const node of app.graph?._nodes ?? []) syncNode(node);
 }
 
-// ── Self-healing triggers ─────────────────────────────────────────────
 document.addEventListener("visibilitychange", () => {
     if (!document.hidden) syncAll();
 });
@@ -149,7 +152,7 @@ try {
 }
 // Periodic fallback only while the tab is visible; returning to the tab
 // triggers an immediate sync above.  Unchanged text is not retransmitted
-// (`since` + the tiny `unchanged` answer).
+// because matching revisions are omitted from the response.
 setInterval(() => {
     if (!document.hidden) syncAll();
 }, SYNC_INTERVAL_MS);
@@ -188,7 +191,7 @@ app.registerExtension({
             const result = originalMenu?.apply(this, arguments);
             options.push({
                 content: "🔄 Sync last output",
-                callback: () => syncNode(this),
+                callback: () => { this._zx21_revision = null; syncNode(this); },
             });
             return result;
         };

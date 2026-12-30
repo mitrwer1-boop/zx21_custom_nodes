@@ -13,6 +13,22 @@ chat-completions output) but working with any OpenAI-compatible API.
 | **Prompt History Viewer** (`PromptHistoryViewer`) | Shows the saved prompt/response entries. |
 | **zx21 Text Output** (`ZX21TextOutput`) | Durable text display for any output: keeps its last value server-side and re-syncs on tab return, reconnect and page reload, so results are not lost when the browser tab was hidden while the prompt finished. |
 
+## v1.1
+
+- Vision selects up to eight frames before transferring a GPU batch to CPU.
+- Conversation memory is scoped to workflow, node, provider, account, model
+  and system prompt. Up to 128 sessions are retained with 40 messages each.
+  Idle sessions expire after one hour on the next memory access. API clients
+  must provide a nonzero workflow ID in `extra_pnginfo.workflow.id` for memory.
+  The separate five-entry prompt history remains shared.
+- Model options use ordered deduplication across the 32 most recently used
+  endpoint/account pairs. Refresh the selector to restore an evicted list.
+- Text Output syncs up to 256 nodes per request. Results appear in memory
+  immediately. Disk writes are grouped over 250 ms and flushed on normal
+  exit. A crash can lose pending writes. The JSON format stays compatible.
+
+Run local checks with `python tests/test_nodes.py` and `node tests/text_output.mjs`.
+
 ## Setup
 
 1. Copy into `ComfyUI/custom_nodes/`, restart ComfyUI, hard-refresh the browser.
@@ -33,7 +49,7 @@ finishes, the `executed` event can be missed and display nodes (Display Any,
 Show Text, …) keep showing stale text until a cached re-run. **zx21 Text
 Output** stores its last value per workflow/node on the server (memory + a
 small JSON file) and the frontend re-syncs it on visibility change, window
-focus, socket reconnect, page load and periodically (every 4 s while the tab
+focus, socket reconnect, page load and periodically (every 15 s while the tab
 is visible; unchanged text is not retransmitted). It also shows the saved
 value after a page/server reload. Right-click → «🔄 Sync last output» forces a
 re-sync. Durable storage is scoped by workflow id; prompts submitted without a
@@ -53,7 +69,7 @@ drop the `.txt` files into `nodes/prompts/`.
 - Vision requires a multimodal model (e.g. `deepseek/deepseek-v4.1-flash`).
 - History files (`nodes/openai_compatible_history.txt`) and the durable output
   store (`nodes/zx21_last_outputs.json`) are local only and git-ignored.
-- Server endpoints: `GET /zx21/history`, `GET /zx21/output`, `POST /zx21/models`.
+- Server endpoints: `GET /zx21/history`, `GET /zx21/output`, `POST /zx21/outputs`, `POST /zx21/models`.
 - These `/zx21/*` endpoints have no authentication of their own (same as the
   ComfyUI core API). Anyone who can reach the ComfyUI API can read the saved
   prompt history and output text — do not expose ComfyUI to untrusted

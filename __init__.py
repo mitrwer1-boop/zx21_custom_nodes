@@ -125,6 +125,27 @@ try:
             })
         return web.json_response(entry)
 
+    @PromptServer.instance.routes.post("/zx21/outputs")
+    async def zx21_outputs(request):
+        """Return changed entries only, scoped to one workflow."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Expected an object"}, status=400)
+        workflow_id = body.get("workflow_id")
+        nodes = body.get("nodes")
+        if (not isinstance(workflow_id, str) or not workflow_id.strip()
+                or not isinstance(nodes, dict) or len(nodes) > 256):
+            return web.json_response({"error": "Invalid workflow or nodes"}, status=400)
+        changed = {}
+        for node_id, revision in nodes.items():
+            entry = get_last_output(node_id, workflow_id)
+            if entry["text"] is not None and entry["revision"] != revision:
+                changed[node_id] = entry
+        return web.json_response({"outputs": changed})
+
     try:  # legacy history endpoint only exists when legacy is installed
         from .legacy.nodes.prompt_history import (
             _load_history as _load_legacy_history,
@@ -166,7 +187,7 @@ try:
         if not base_url:
             return web.json_response({"models": [], "error": "base_url is empty"})
 
-        now = time.time()
+        now = time.monotonic()
 
         cache_key = (base_url, key_fingerprint(api_key))
 
@@ -174,6 +195,7 @@ try:
             with _MODEL_CACHE_LOCK:
                 cached = _MODEL_CACHE.get(cache_key)
             if cached and now - cached[0] < _MODEL_CACHE_TTL:
+                record_models(base_url, cached[1], cache_key[1])
                 return web.json_response({
                     "models": cached[1],
                     "count": len(cached[1]),
@@ -191,7 +213,8 @@ try:
             print(f"[zx21] model list failed for {base_url}: {error}")
             return web.json_response({"models": [], "error": str(error)[:300]})
 
-        record_models(base_url, models)
+        record_models(base_url, models, cache_key[1])
+        now = time.monotonic()
 
         with _MODEL_CACHE_LOCK:
             expired = [k for k, (ts, _) in _MODEL_CACHE.items()

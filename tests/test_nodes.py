@@ -3,6 +3,7 @@
 Run from the repository root:  python tests/test_nodes.py
 Image tests are skipped when numpy/Pillow are not installed.
 """
+from unittest.mock import patch
 import base64
 import io
 import sys
@@ -193,7 +194,7 @@ def test_http_routes():
     spec.loader.exec_module(pkg)
 
     expected = {("GET", "/zx21/history"), ("GET", "/zx21/output"),
-                ("POST", "/zx21/models")}
+                ("POST", "/zx21/models"), ("POST", "/zx21/outputs")}
     if (ROOT / "legacy").is_dir():  # optional local-only subpackage
         expected.add(("GET", "/zx21/legacy/history"))
     check("routes registered", set(routes) == expected, f"got {sorted(routes)}")
@@ -289,6 +290,16 @@ def test_http_routes():
                   same_tick.get("text") == "second"
                   and same_tick.get("unchanged") is not True)
 
+            pkg_text.record_output("9", "other", "wf-2")
+            batch = asyncio.run(_call("/zx21/outputs", {
+                "workflow_id": "wf-1",
+                "nodes": {"7": None, "6": second["revision"], "9": None},
+            }))
+            check("batch skips unchanged and foreign outputs",
+                  list(batch["outputs"]) == ["7"]
+                  and batch["outputs"]["7"]["text"] == "hello")
+            check("malformed batch rejected",
+                  "error" in asyncio.run(_call("/zx21/outputs", [])))
             pkg_text.record_output("8", "orphan", workflow_id="")
             check("empty workflow id is not stored",
                   pkg_text.get_last_output("8", "")["text"] is None
@@ -298,6 +309,7 @@ def test_http_routes():
             check("zero workflow id is treated as empty",
                   zero["text"] is None and zero["workflow_id"] == "")
         finally:
+            pkg_text._flush_store()
             pkg_text.STORE_FILE = old_store
             pkg_text._LAST_OUTPUTS.clear()
 
@@ -370,8 +382,14 @@ def test_text_output_node():
             check("other workflow isolated",
                   text_output.get_last_output("3", "wf-2")["text"] is None)
 
+            text_output.record_output("4", "burst", "wf-1")
+            timer = text_output._SAVE_TIMER
+            if timer:
+                timer.join(timeout=3)
             text_output._LAST_OUTPUTS.clear()
             text_output._load_store()
+            check("delayed write includes latest output",
+                  text_output.get_last_output("4", "wf-1")["text"] == "burst")
             check("store persisted on disk",
                   text_output.get_last_output("3", "wf-1")["text"] == "hello")
 
@@ -411,6 +429,7 @@ def test_text_output_node():
             text_output.record_output("1", bad, "wf-1")
             stored_bad = text_output.get_last_output("1", "wf-1")["text"]
             check("lone surrogate saved without error", stored_bad == bad)
+            text_output._flush_store()
             leftover_tmp = Path(str(text_output.STORE_FILE) + ".tmp")
             check("no tmp left after surrogate write", not leftover_tmp.exists())
             text_output._LAST_OUTPUTS.clear()
@@ -423,14 +442,79 @@ def test_text_output_node():
             blocked.mkdir()
             text_output.STORE_FILE = blocked
             text_output.record_output("9", "private text", "wf-1")
+            text_output._flush_store()
             leftover = Path(str(blocked) + ".tmp")
             check("tmp file cleaned on failure", not leftover.exists())
         finally:
+            text_output._flush_store()
             text_output.STORE_FILE = old_store
             text_output._LAST_OUTPUTS.clear()
 
 
+def test_v11():
+    import nodes.model_selector as selector
+    import types
+    loader = Loader()
+    keys = [loader._memory_key("1", "url", "m", "", "key", wf)
+            for wf in ("a", "b", "c")]
+    a, b, c = keys
+    with patch.object(Loader, "SESSION_LIMIT", 2), patch("time.monotonic") as clock:
+        clock.return_value = 1
+        loader._remember_turn(a, "first", "answer")
+        check("workflows isolated", not loader._get_history(b))
+        loader._remember_turn(b, "second", "answer")
+        loader._get_history(a)
+        loader._remember_turn(c, "third", "answer")
+        check("least recently used evicted", not loader._get_history(b))
+        loader._clear_memory("1", "c")
+        check("clear scoped to one workflow",
+              not loader._get_history(c) and bool(loader._get_history(a)))
+        clock.return_value += Loader.SESSION_TTL
+        check("idle conversation expires", not loader._get_history(a))
+
+    with patch.object(selector, "_MODEL_LISTS", {}):
+        selector.record_models("url", ["x", "y"], "a")
+        selector.record_models("url", ["y", "z"], "b")
+        check("model options stable across accounts",
+              selector.all_model_options() == selector.FALLBACK_MODELS + ["x", "y", "z"])
+        for i in range(50):
+            selector.record_models(str(i), ["x"])
+        check("bounded option cache", len(selector._MODEL_LISTS) == 32)
+
+    try:
+        import numpy as np
+        import PIL
+    except ImportError:
+        return
+
+    transfers = []
+
+    class Tensor:
+        ndim = 4
+
+        def __init__(self, count):
+            self.count = count
+
+        def __getitem__(self, index):
+            return Tensor(len(range(self.count)[index]))
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            transfers.append(self.count)
+            return self
+
+        def numpy(self):
+            return np.zeros((self.count, 4, 4, 3), dtype=np.float32)
+
+    with patch.dict(sys.modules, torch=types.SimpleNamespace(Tensor=Tensor)):
+        images = loader._encode_images(Tensor(100))
+        check("batch sliced before CPU transfer", transfers == [8] and len(images) == 8)
+
+
 if __name__ == "__main__":
+    test_v11()
     test_reasoning_extraction()
     test_history_clamp()
     test_memory_key()

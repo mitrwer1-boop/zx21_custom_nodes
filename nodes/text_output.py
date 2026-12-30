@@ -14,6 +14,7 @@ workflow id (headless API clients) are not stored: they have no unique scope
 to sync against, so the node simply behaves like a normal display node.
 """
 
+import atexit
 import json
 import threading
 import time
@@ -32,6 +33,9 @@ EMPTY_WORKFLOW_IDS = frozenset({
 })
 
 _STORE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
+_SAVE_TIMER = None
+SAVE_DELAY = 0.25
 _LAST_OUTPUTS: Dict[str, Dict[str, Any]] = {}
 _REVISION_COUNTER = 0
 
@@ -76,20 +80,32 @@ def _load_store() -> None:
         print(f"{TAG} could not read last outputs: {error}")
 
 
-def _save_store_locked() -> None:
-    """Persist the newest STORE_LIMIT entries atomically (caller holds lock)."""
-    recent = sorted(
-        _LAST_OUTPUTS.items(), key=lambda item: item[1].get("ts", 0.0)
-    )[-STORE_LIMIT:]
-    _LAST_OUTPUTS.clear()
-    _LAST_OUTPUTS.update(dict(recent))
+def _flush_store() -> None:
+    """Coalesce bursts, but keep reads available during disk writes."""
+    global _SAVE_TIMER
+    with _WRITE_LOCK:
+        with _STORE_LOCK:
+            if _SAVE_TIMER is None:
+                return
+            _SAVE_TIMER.cancel()
+            _SAVE_TIMER = None
+            snapshot = dict(_LAST_OUTPUTS)
+        try:
+            _save_snapshot(snapshot)
+        except Exception as error:
+            print(f"{TAG} could not save last output: {error}")
 
+
+atexit.register(_flush_store)
+
+
+def _save_snapshot(snapshot: dict) -> None:
     temporary_file = STORE_FILE.with_name(STORE_FILE.name + ".tmp")
     try:
         # ensure_ascii=True escapes lone surrogates / non-UTF-8-safe strings,
         # so writing the file can never fail with UnicodeEncodeError.
         temporary_file.write_text(
-            json.dumps(_LAST_OUTPUTS, ensure_ascii=True),
+            json.dumps(snapshot, ensure_ascii=True),
             encoding="utf-8",
         )
         temporary_file.replace(STORE_FILE)
@@ -123,7 +139,7 @@ def record_output(node_id: str, text: str, workflow_id: str = "") -> None:
     `revision` is a globally monotonic version used for change detection;
     `ts` is informational only (wall clock can repeat or go backwards).
     """
-    global _REVISION_COUNTER
+    global _REVISION_COUNTER, _SAVE_TIMER
     if not node_id:
         return
     workflow_id = _normalize_workflow_id(workflow_id)
@@ -140,12 +156,13 @@ def record_output(node_id: str, text: str, workflow_id: str = "") -> None:
             "node_id": str(node_id),
             "workflow_id": workflow_id,
         }
-        try:
-            _save_store_locked()
-        except Exception as error:
-            # Persisting is best-effort; the in-memory copy still works and
-            # the node execution must not fail because of a store problem.
-            print(f"{TAG} could not save last output: {error}")
+        while len(_LAST_OUTPUTS) > STORE_LIMIT:
+            oldest = min(_LAST_OUTPUTS, key=lambda k: _LAST_OUTPUTS[k]["revision"])
+            del _LAST_OUTPUTS[oldest]
+        if _SAVE_TIMER is None:
+            _SAVE_TIMER = threading.Timer(SAVE_DELAY, _flush_store)
+            _SAVE_TIMER.daemon = True
+            _SAVE_TIMER.start()
 
 
 def get_last_output(node_id: str, workflow_id: str = "") -> Dict[str, Any]:

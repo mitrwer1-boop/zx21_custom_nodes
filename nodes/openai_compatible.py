@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import base64
 import io
 import json
@@ -14,14 +15,13 @@ except ImportError:
     from api_client import LLMClient
     from model_selector import key_fingerprint
 
-# Conversation-memory key: (unique_id, base_url, model, system_prompt,
-# api_key fingerprint).  The raw key is never part of the key.
-MemoryKey = Tuple[str, str, str, str, str]
-
 try:
-    from .api_client import LLMClient
+    from .text_output import _workflow_id_from
 except ImportError:
-    from api_client import LLMClient
+    from text_output import _workflow_id_from
+
+# Workflow, node, endpoint, model, system prompt, key fingerprint.
+MemoryKey = Tuple[str, str, str, str, str, str]
 
 try:
     from .folder_registry import system_prompt_options, load_system_prompt
@@ -66,7 +66,10 @@ class OpenAICompatibleLoader:
     JPEG_QUALITY = 85
 
     # Local ComfyUI memory, not API-side conversation memory.
-    _MEMORY_STORE = {}
+    _MEMORY_STORE = OrderedDict()
+    _MEMORY_LOCK = threading.Lock()
+    SESSION_LIMIT = 128
+    SESSION_TTL = 3600
     MEMORY_LIMIT = 40
 
     # Persistent, on-disk history.  It is intentionally independent from the
@@ -139,6 +142,7 @@ class OpenAICompatibleLoader:
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
+                "extra_pnginfo": "EXTRA_PNGINFO",
             },
         }
 
@@ -187,11 +191,13 @@ class OpenAICompatibleLoader:
         model: str,
         system_prompt: str,
         api_key: str = "",
+        workflow_id: str = "",
     ) -> MemoryKey:
         """Conversation memory is per node AND per provider config, so a
         model, endpoint or account switch never inherits the previous
         context.  The API key is fingerprinted, never stored raw."""
         return (
+            workflow_id,
             unique_id,
             base_url,
             model,
@@ -199,42 +205,44 @@ class OpenAICompatibleLoader:
             key_fingerprint(api_key),
         )
 
-    def _clear_memory(self, unique_id: str) -> None:
-        """Drop every stored conversation belonging to this node."""
-        if not unique_id:
-            return
-        for key in [k for k in self._MEMORY_STORE if k[0] == unique_id]:
-            self._MEMORY_STORE.pop(key, None)
+    def _clear_memory(self, unique_id: str, workflow_id: str = "") -> None:
+        with self._MEMORY_LOCK:
+            for key in list(self._MEMORY_STORE):
+                if key[:2] == (workflow_id, unique_id):
+                    del self._MEMORY_STORE[key]
+
+    def _touch_session(self, key: MemoryKey, create: bool) -> list:
+        """Caller holds _MEMORY_LOCK. Sessions are ordered by last use."""
+        now = time.monotonic()
+        store = self._MEMORY_STORE
+        while store and now - next(iter(store.values()))[0] >= self.SESSION_TTL:
+            store.popitem(last=False)
+        if key not in store and not create:
+            return []
+        history = store.pop(key, (now, []))[1]
+        store[key] = (now, history)
+        if len(store) > self.SESSION_LIMIT:
+            store.popitem(last=False)
+        return history
 
     def _get_history(self, memory_key: MemoryKey | None) -> List[Dict[str, Any]]:
         if not memory_key:
             return []
-
-        return list(self._MEMORY_STORE.get(memory_key, []))
+        with self._MEMORY_LOCK:
+            return list(self._touch_session(memory_key, create=False))
 
     def _remember_turn(
-        self,
-        memory_key: MemoryKey,
-        user_text: str,
-        assistant_text: str,
+        self, memory_key: MemoryKey | None, user_text: str, assistant_text: str,
     ) -> None:
         if not memory_key:
             return
-
-        history = self._MEMORY_STORE.setdefault(memory_key, [])
-
-        history.append({
-            "role": "user",
-            "content": user_text,
-        })
-
-        history.append({
-            "role": "assistant",
-            "content": assistant_text,
-        })
-
-        if len(history) > self.MEMORY_LIMIT:
-            del history[: len(history) - self.MEMORY_LIMIT]
+        with self._MEMORY_LOCK:
+            history = self._touch_session(memory_key, create=True)
+            history.extend([
+                {"role": "user", "content": user_text},
+                {"role": "assistant", "content": assistant_text},
+            ])
+            del history[:-self.MEMORY_LIMIT]
 
     def _truncate_for_history(self, text: str) -> str:
         if len(text) > self.HISTORY_TEXT_LIMIT:
@@ -378,6 +386,9 @@ class OpenAICompatibleLoader:
         try:
             import torch
             if isinstance(image, torch.Tensor):
+                # Slice the batch on its original device before copying to RAM.
+                if image.ndim == 4:
+                    image = image[:cls.MAX_IMAGES]
                 frames = image.detach().cpu().numpy()
             else:
                 frames = np.asarray(image)
@@ -449,6 +460,7 @@ class OpenAICompatibleLoader:
         reasoning_effort: str = "high",
         image: Any = None,
         unique_id: str = "",
+        extra_pnginfo: Any = None,
     ) -> dict:
         base_url = base_url.strip()
         api_key = api_key.strip()
@@ -474,12 +486,14 @@ class OpenAICompatibleLoader:
         if system_prompt == "None (empty)":
             resolved_system_prompt = None
 
+        workflow_id = _workflow_id_from(extra_pnginfo)
+        enable_memory = bool(enable_memory and unique_id and workflow_id)
         if not enable_memory:
-            self._clear_memory(unique_id)
+            self._clear_memory(unique_id, workflow_id)
             memory_key = None
         else:
             memory_key = self._memory_key(
-                unique_id, base_url, model, resolved_system_prompt or "", api_key
+                unique_id, base_url, model, resolved_system_prompt or "", api_key, workflow_id
             )
 
         messages: List[Dict[str, Any]] = []
