@@ -5,19 +5,17 @@ Single source of truth for all API calls in zx21_custom_nodes.
 Features:
   - Smart retry with Retry-After header respect + exponential backoff + jitter
   - SSL compatibility for Chinese API providers
-  - Request size logging
+  - Cancellable streaming and JSON chat
 """
 
 import math
-import time
 import random
 import json
 import ssl
 import urllib.request
-import urllib.error
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Optional
 
 
 # ─── HTTP Client ─────────────────────────────────────────────────────────────
@@ -139,95 +137,14 @@ class LLMClient:
             body = resp.read().decode("utf-8")
             return json.loads(body)
 
-    def chat(self, payload: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
-        """
-        Send a chat completion request.
-
-        Returns:
-            Tuple of (response_content, full_response_data)
-
-        Raises:
-            Exception with structured error message if all retries fail.
-        """
-        headers = self._get_headers()
-
-        data_bytes = json.dumps(payload).encode("utf-8")
-        data_size_mb = len(data_bytes) / (1024 * 1024)
-        if data_size_mb > 1:
-            print(f"{self.TAG} Request payload size: {data_size_mb:.2f} MB")
-
-        last_error = None
-
-        for attempt in range(self.max_retries + 1):
-            try:
-                req = urllib.request.Request(
-                    self.url, data=data_bytes, headers=headers, method="POST"
-                )
-                with urllib.request.urlopen(
-                    req, timeout=self.timeout, context=self._ctx
-                ) as resp:
-                    body = resp.read().decode("utf-8")
-                    data = json.loads(body)
-
-                    if "choices" not in data or len(data["choices"]) == 0:
-                        raise ValueError(
-                            f"API response missing 'choices'. Response: {json.dumps(data)[:300]}"
-                        )
-
-                    message = data["choices"][0].get("message") or {}
-                    content = message.get("content")
-
-                    if content is None:
-                        content = ""
-
-                    return content, data
-
-            except urllib.error.HTTPError as e:
-                error_body = e.read().decode("utf-8", errors="replace")
-
-                if _is_retryable(e.code) and attempt < self.max_retries:
-                    # Respect Retry-After header if present ("0" = retry now)
-                    wait = _parse_retry_after(e.headers)
-                    if wait is None:
-                        wait = self._backoff(attempt, is_rate_limit=(e.code == 429))
-                    print(
-                        f"{self.TAG} HTTP {e.code} Error. "
-                        f"Retrying {attempt + 1}/{self.max_retries} "
-                        f"(wait {wait:.1f}s)..."
-                    )
-                    time.sleep(wait)
-                    continue
-
-                raise Exception(f"HTTP {e.code} | {error_body}")
-
-            except urllib.error.URLError as e:
-                last_error = e
-                error_msg = str(e.reason)
-
-                if self._is_connection_error(error_msg) and attempt < self.max_retries:
-                    wait = self._backoff(attempt)
-                    print(f"{self.TAG} Connection Error. Retrying {attempt + 1}/{self.max_retries} (wait {wait:.1f}s)...")
-                    time.sleep(wait)
-                    continue
-
-                raise Exception(f"URLError | {error_msg}")
-
-            except (TimeoutError, OSError) as e:
-                last_error = e
-                if attempt < self.max_retries:
-                    wait = self._backoff(attempt)
-                    print(f"{self.TAG} Timeout/IO Error. Retrying {attempt + 1}/{self.max_retries} (wait {wait:.1f}s)...")
-                    time.sleep(wait)
-                    continue
-                raise Exception(f"TimeoutError | Request hung for over {self.timeout} seconds")
-
-        # All retries exhausted
-        if last_error:
-            raise Exception(
-                f"URLError | {str(getattr(last_error, 'reason', last_error))} "
-                f"(Failed after {self.max_retries} retries)"
-            )
-        raise Exception("Unknown error occurred")
+    def chat(self, payload: Dict[str, Any], progress=None, check_interrupt=None):
+        try:
+            from .streaming import request, run_chat
+        except ImportError:
+            from streaming import request, run_chat
+        operation = request(self, payload, progress or (lambda *_: None),
+                            _parse_retry_after, _is_retryable)
+        return run_chat(operation, check_interrupt or (lambda: None))
 
     @staticmethod
     def _backoff(attempt: int, is_rate_limit: bool = False) -> float:
@@ -237,9 +154,3 @@ class LLMClient:
             base = max(5, base * 3)  # Much longer for rate limits
         jitter = random.uniform(0, base * 0.3)
         return base + jitter
-
-    @staticmethod
-    def _is_connection_error(msg: str) -> bool:
-        """Check if error message indicates a retryable connection issue."""
-        keywords = ("Broken pipe", "Connection", "EOF", "reset by peer", "ECONNRESET")
-        return any(kw.lower() in msg.lower() for kw in keywords)

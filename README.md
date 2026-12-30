@@ -13,6 +13,25 @@ chat-completions output) but working with any OpenAI-compatible API.
 | **Prompt History Viewer** (`PromptHistoryViewer`) | Shows the saved prompt/response entries. |
 | **zx21 Text Output** (`ZX21TextOutput`) | Durable text display for any output: keeps its last value server-side and re-syncs on tab return, reconnect and page reload, so results are not lost when the browser tab was hidden while the prompt finished. |
 
+## v1.2
+
+- **Streaming** is on by default. A temporary panel shows the latest 12,000
+  characters of the answer and expandable provider reasoning in the submitting
+  tab. The two output sockets receive complete strings once generation finishes.
+  Disable Streaming for JSON-only APIs. Explicit HTTP 400/422 rejections of
+  stream options trigger a compatibility retry. Truncated streams are never
+  replayed or saved as completed turns.
+- **Stop** interrupts the current ComfyUI prompt, including downstream steps.
+  The standard ComfyUI interrupt works too, even during connection setup,
+  a stalled response or a retry delay. Closing the connection cannot guarantee
+  the provider stops compute or billing.
+- Statistics below the adapter show provider input, completion and reasoning
+  tokens, total request time, time to first nonempty answer or reasoning delta
+  (TTFT), and average completion tokens per second including wait time.
+  Missing measurements show a dash. JSON responses have no TTFT.
+- Uses ComfyUI's bundled aiohttp. For offline integration tests run
+  `python tests/test_streaming.py` and `node tests/live.mjs`.
+
 ## v1.1
 
 - Vision selects up to eight frames before transferring a GPU batch to CPU.

@@ -1,8 +1,8 @@
 from collections import OrderedDict
 import base64
+import time
 import io
 import json
-import time
 import re
 import threading
 from pathlib import Path
@@ -16,8 +16,10 @@ except ImportError:
     from model_selector import key_fingerprint
 
 try:
+    from .streaming import LiveRun
     from .text_output import _workflow_id_from
 except ImportError:
+    from streaming import LiveRun
     from text_output import _workflow_id_from
 
 # Workflow, node, endpoint, model, system prompt, key fingerprint.
@@ -139,6 +141,11 @@ class OpenAICompatibleLoader:
                                "to the model as vision input. Requires a "
                                "multimodal model.",
                 }),
+                "stream": ("BOOLEAN", {
+                    "default": True,
+                    "label": "Streaming",
+                    "tooltip": "Preview live output. Disable for JSON-only providers.",
+                }),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -157,15 +164,16 @@ class OpenAICompatibleLoader:
     def _success(
         text: str,
         reasoning: str,
-        in_tok: int,
-        out_tok: int,
-        reasoning_tok: int = 0,
+        in_tok: int | str,
+        out_tok: int | str,
+        reasoning_tok: int | str = 0,
+        stats: str = "",
     ) -> dict:
         return {
             "ui": {
                 "text": [
                     f"Token Usage:\nInput: {in_tok}\nOutput: {out_tok}\n"
-                    f"Reasoning: {reasoning_tok}"
+                    f"Reasoning: {reasoning_tok}\n{stats}"
                 ]
             },
             "result": (text, reasoning),
@@ -461,6 +469,7 @@ class OpenAICompatibleLoader:
         image: Any = None,
         unique_id: str = "",
         extra_pnginfo: Any = None,
+        stream: bool = True,
     ) -> dict:
         base_url = base_url.strip()
         api_key = api_key.strip()
@@ -525,23 +534,23 @@ class OpenAICompatibleLoader:
                 (reasoning_effort or "").strip().lower() or "high"
             )
 
-        start = time.time()
+        if stream:
+            payload["stream"] = True
+        try:
+            from comfy.model_management import throw_exception_if_processing_interrupted
+        except ImportError:
+            def throw_exception_if_processing_interrupted():
+                pass
+        throw_exception_if_processing_interrupted()
 
-        print(
-            f"{self.TAG} {time.strftime('%H:%M:%S')} → {model} | "
-            f"memory={enable_memory} | thinking={thinking}"
-            f" ({payload.get('reasoning_effort', 'off')})"
-            + (f" | img(x{len(image_urls)})" if image_urls else "")
-        )
-
-        if resolved_system_prompt:
-            print(f"   sys│ {resolved_system_prompt[:60].replace(chr(10), ' ')}...")
-
-        print(f"   in │ {prompt[:80].replace(chr(10), ' ')}...")
-
+        live = LiveRun(unique_id, workflow_id)
+        state = "cancelled"
         try:
             client = LLMClient(base_url, api_key)
-            response_content, data = client.chat(payload)
+            response_content, data = client.chat(
+                payload, live.progress, throw_exception_if_processing_interrupted
+            )
+            throw_exception_if_processing_interrupted()
 
             response_content = response_content or ""
             data = data or {}
@@ -553,42 +562,12 @@ class OpenAICompatibleLoader:
 
             usage = data.get("usage") or {}
 
-            input_tokens = usage.get("prompt_tokens", 0)
-            output_tokens = usage.get("completion_tokens", 0)
+            input_tokens = usage.get("prompt_tokens", "—")
+            output_tokens = usage.get("completion_tokens", "—")
 
             details = usage.get("completion_tokens_details") or {}
-            reasoning_tokens = (
-                details.get("reasoning_tokens")
-                or usage.get("reasoning_tokens")
-                or 0
-            )
-
-            elapsed_ms = int((time.time() - start) * 1000)
-
-            print(f"   out│ {response_content[:80].replace(chr(10), ' ')}...")
-
-            print(
-                f"{self.TAG} {time.strftime('%H:%M:%S')} ← "
-                f"{input_tokens}/{output_tokens}t "
-                f"(reasoning {reasoning_tokens}t) ({elapsed_ms}ms)"
-            )
-
-            if reasoning_content:
-                print(
-                    f"{self.TAG} 🧠 Reasoning captured "
-                    f"({len(reasoning_content)} chars):"
-                )
-                print(reasoning_content[:150] + "...")
-            elif thinking:
-                choices = data.get("choices") or []
-                first_choice = (choices[0] if choices else None) or {}
-                message = first_choice.get("message") or {}
-                print(
-                    f"{self.TAG} ⚠ Thinking is ON but the provider returned no "
-                    f"reasoning. message fields: "
-                    f"{', '.join(sorted(message.keys())) or 'none'}"
-                )
-
+            reasoning_tokens = details.get("reasoning_tokens", usage.get("reasoning_tokens", "—"))
+            stats = live.stats(usage)
             if enable_memory:
                 self._remember_turn(
                     memory_key,
@@ -601,16 +580,21 @@ class OpenAICompatibleLoader:
                 response=response_content,
             )
 
+            state = "done"
             return self._success(
                 text=response_content,
                 reasoning=reasoning_content,
                 in_tok=input_tokens,
                 out_tok=output_tokens,
                 reasoning_tok=reasoning_tokens,
+                stats=stats,
             )
 
         except Exception as e:
-            return self._error_result(str(e))
+            state = "error"
+            return self._error_result(str(e) or type(e).__name__)
+        finally:
+            live.send(state)
 
 
 NODE_CLASS_MAPPINGS = {
