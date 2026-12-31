@@ -12,7 +12,9 @@ folder is present in a local install.
 """
 
 import asyncio
-import threading
+import hashlib
+import sqlite3
+from .nodes import library
 import time
 
 from .nodes.api_client import LLMClient
@@ -20,6 +22,7 @@ from .nodes.model_selector import (
     NODE_CLASS_MAPPINGS as _SELECTOR_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as _SELECTOR_DISPLAY,
     LLMModelSelector,
+    describe,
     key_fingerprint,
     record_models,
 )
@@ -68,7 +71,7 @@ WEB_DIRECTORY = "./web"
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 
-# Small read-only endpoints so the frontend can refresh the history viewers
+# Local endpoints so the frontend can refresh the history viewers
 # and the model dropdown without queueing a node.
 try:
     from aiohttp import web
@@ -78,7 +81,27 @@ try:
 
     @PromptServer.instance.routes.get("/zx21/history")
     async def zx21_history(_request):
-        return web.json_response(_load_history())
+        return web.json_response(await asyncio.to_thread(_load_history))
+
+    @PromptServer.instance.routes.get("/zx21/library")
+    async def zx21_library(request):
+        try:
+            return web.json_response(await asyncio.to_thread(library.browse, dict(request.query)))
+        except (ValueError, OverflowError):
+            return web.json_response({"error": "Invalid filter"}, status=400)
+
+    @PromptServer.instance.routes.post("/zx21/library")
+    async def zx21_library_edit(request):
+        if request.content_type != "application/json":
+            return web.json_response({"error": "Expected JSON"}, status=415)
+        try:
+            return web.json_response(await asyncio.to_thread(library.change, await request.json()))
+        except (ValueError, OverflowError):
+            return web.json_response({"error": "Invalid operation"}, status=400)
+
+    @PromptServer.instance.routes.get("/zx21/recent")
+    async def zx21_recent(_request):
+        return web.json_response(await asyncio.to_thread(library.recent))
 
     @PromptServer.instance.routes.get("/zx21/output")
     async def zx21_output(request):
@@ -159,13 +182,7 @@ try:
 
     # ── Model list for the LLM Model Selector node ───────────────────
 
-    # (base_url, api-key fingerprint) -> (timestamp, model ids).  Bounded:
-    # expired entries are purged on every write, the oldest entry is evicted
-    # when the limit is reached, and raw API keys are never stored.
-    _MODEL_CACHE = {}
-    _MODEL_CACHE_LIMIT = 32
-    _MODEL_CACHE_TTL = 300.0
-    _MODEL_CACHE_LOCK = threading.Lock()
+    _MODEL_CACHE_TTL = 86400
 
     @PromptServer.instance.routes.post("/zx21/models")
     async def zx21_models(request):
@@ -180,52 +197,45 @@ try:
         except Exception:
             body = {}
 
-        base_url = str(body.get("base_url") or "").strip()
+        if not isinstance(body, dict):
+            body = {}
+        base_url = str(body.get("base_url") or "").strip().rstrip("/")
         api_key = str(body.get("api_key") or "").strip()
         force = bool(body.get("force"))
 
         if not base_url:
             return web.json_response({"models": [], "error": "base_url is empty"})
 
-        now = time.monotonic()
-
-        cache_key = (base_url, key_fingerprint(api_key))
-
-        if not force:
-            with _MODEL_CACHE_LOCK:
-                cached = _MODEL_CACHE.get(cache_key)
-            if cached and now - cached[0] < _MODEL_CACHE_TTL:
-                record_models(base_url, cached[1], cache_key[1])
-                return web.json_response({
-                    "models": cached[1],
-                    "count": len(cached[1]),
-                    "cached": True,
-                })
-
+        fingerprint = key_fingerprint(api_key)
+        scope = hashlib.sha256((base_url + "\0" + fingerprint).encode()).hexdigest()
         try:
-            # Run the blocking urllib call in a worker thread so the ComfyUI
-            # event loop (shared with the whole UI) never stalls on a slow
-            # or unreachable <base_url>/models.
-            models = await asyncio.to_thread(
-                LLMModelSelector.fetch_models, base_url, api_key
-            )
-        except Exception as error:
-            print(f"[zx21] model list failed for {base_url}: {error}")
-            return web.json_response({"models": [], "error": str(error)[:300]})
-
-        record_models(base_url, models, cache_key[1])
-        now = time.monotonic()
-
-        with _MODEL_CACHE_LOCK:
-            expired = [k for k, (ts, _) in _MODEL_CACHE.items()
-                       if now - ts >= _MODEL_CACHE_TTL]
-            for k in expired:
-                _MODEL_CACHE.pop(k, None)
-            if len(_MODEL_CACHE) >= _MODEL_CACHE_LIMIT and cache_key not in _MODEL_CACHE:
-                oldest = min(_MODEL_CACHE, key=lambda k: _MODEL_CACHE[k][0])
-                _MODEL_CACHE.pop(oldest, None)
-            _MODEL_CACHE[cache_key] = (now, models)
-
-        return web.json_response({"models": models, "count": len(models)})
+            cached = await asyncio.to_thread(library.catalog, scope)
+        except (sqlite3.Error, ValueError):
+            cached = None
+        fresh = cached and 0 <= time.time() - cached[0] < _MODEL_CACHE_TTL
+        stale = False
+        if fresh and not force:
+            details = cached[1]
+        else:
+            try:
+                entries = await asyncio.to_thread(LLMModelSelector.fetch_models, base_url, api_key)
+                details = describe(entries)
+                if not details:
+                    raise ValueError("No models returned")
+            except Exception as error:
+                if not cached:
+                    return web.json_response({"models": [], "error": str(error)[:300]})
+                details = cached[1]
+                stale = True
+            if not stale:
+                try:
+                    await asyncio.to_thread(library.catalog, scope, details)
+                except sqlite3.Error as error:
+                    print(f"[zx21] Cannot persist model list: {error}")
+        models = sorted(details)
+        record_models(base_url, models, fingerprint)
+        return web.json_response({"models": models, "details": details, "scope": scope,
+                                  "count": len(models), "stale": stale,
+                                  "cached": bool((fresh and not force) or stale)})
 except Exception as _route_error:  # pragma: no cover
     print(f"[zx21] server endpoints unavailable: {_route_error}")

@@ -194,7 +194,8 @@ def test_http_routes():
     spec.loader.exec_module(pkg)
 
     expected = {("GET", "/zx21/history"), ("GET", "/zx21/output"),
-                ("POST", "/zx21/models"), ("POST", "/zx21/outputs")}
+                ("GET", "/zx21/library"), ("POST", "/zx21/library"),
+                ("GET", "/zx21/recent"), ("POST", "/zx21/models"), ("POST", "/zx21/outputs")}
     if (ROOT / "legacy").is_dir():  # optional local-only subpackage
         expected.add(("GET", "/zx21/legacy/history"))
     check("routes registered", set(routes) == expected, f"got {sorted(routes)}")
@@ -207,6 +208,8 @@ def test_http_routes():
         response = await routes[("POST", path)](request)
         return response.payload
 
+    temporary = tempfile.TemporaryDirectory()
+    pkg.library.LEGACY = Path(temporary.name) / "history.txt"
     # happy path + cache (fetch_models is stubbed: no network in tests)
     pkg.LLMModelSelector.fetch_models = staticmethod(
         lambda base_url, api_key: ["model-a", "model-b"])
@@ -316,24 +319,21 @@ def test_http_routes():
     # cache hygiene: bounded size, fingerprinted keys, expired entries purged
     pkg.LLMModelSelector.fetch_models = staticmethod(
         lambda base_url, api_key: ["m"])
-    pkg._MODEL_CACHE.clear()
+
     for i in range(40):
         async def _body_i(i=i):
             return {"base_url": f"https://cache{i}/v1", "api_key": f"key-{i}",
                     "force": True}
         asyncio.run(routes[("POST", "/zx21/models")](
             types.SimpleNamespace(json=_body_i)))
-    check("model cache bounded", len(pkg._MODEL_CACHE) <= 32,
-          f"size={len(pkg._MODEL_CACHE)}")
-    check("raw api keys not in cache keys",
-          not any("key-" in str(k) for k in pkg._MODEL_CACHE))
-    stale_key = ("https://stale/v1", "0" * 16)
-    pkg._MODEL_CACHE[stale_key] = (0.0, ["old"])  # timestamp far in the past
-    async def _body_refresh():
-        return {"base_url": "https://fresh/v1", "api_key": "", "force": True}
-    asyncio.run(routes[("POST", "/zx21/models")](
-        types.SimpleNamespace(json=_body_refresh)))
-    check("expired entries purged on write", stale_key not in pkg._MODEL_CACHE)
+    with pkg.library.connect() as db:
+        rows = db.execute("SELECT scope FROM catalog").fetchall()
+        check("model cache bounded", len(rows) == 32)
+        check("raw keys absent", not any("key-" in r[0] for r in rows))
+        db.execute("UPDATE catalog SET saved=0")
+    fresh = asyncio.run(_call("/zx21/models", {"base_url": "https://cache39/v1", "api_key": "key-39"}))
+    check("refresh after expiration", not fresh["cached"])
+    temporary.cleanup()
 
 
 def test_history_saves_without_reasoning():
@@ -345,18 +345,18 @@ def test_history_saves_without_reasoning():
         loader._PERSISTENT_HISTORY_FILE = Path(tmp) / "history.json"
         loader._save_persistent_turn(
             prompt="p" * 25, response="r" * 25, )
-        data = json.loads(loader._PERSISTENT_HISTORY_FILE.read_text("utf-8"))
+        from nodes.library import latest
+        data = latest(loader._PERSISTENT_HISTORY_FILE)
     check("history entry fields", set(data[-1]) == {"timestamp", "prompt", "response"})
-    check("history text capped at 20k",
+    check("history text preserved",
           len(data[-1]["prompt"]) == 25 and len(data[-1]["response"]) == 25)
     huge = "x" * 25001
     with tempfile.TemporaryDirectory() as tmp:
         loader._PERSISTENT_HISTORY_FILE = Path(tmp) / "history.json"
         loader._save_persistent_turn(prompt=huge, response="")
-        data = json.loads(loader._PERSISTENT_HISTORY_FILE.read_text("utf-8"))
-    check("oversized field truncated",
-          len(data[-1]["prompt"]) == 20000 + len("...[truncated]")
-          and data[-1]["prompt"].endswith("...[truncated]"))
+        from nodes.library import latest
+        data = latest(loader._PERSISTENT_HISTORY_FILE)
+    check("complete long prompt can be restored", data[-1]["prompt"] == huge)
 
 
 def test_text_output_node():

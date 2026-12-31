@@ -2,7 +2,7 @@ from collections import OrderedDict
 import base64
 import time
 import io
-import json
+import sqlite3
 import re
 import threading
 from pathlib import Path
@@ -16,9 +16,11 @@ except ImportError:
     from model_selector import key_fingerprint
 
 try:
+    from . import library
     from .streaming import LiveRun
     from .text_output import _workflow_id_from
 except ImportError:
+    import library
     from streaming import LiveRun
     from text_output import _workflow_id_from
 
@@ -79,10 +81,6 @@ class OpenAICompatibleLoader:
     _PERSISTENT_HISTORY_FILE = Path(__file__).with_name(
         "openai_compatible_history.txt"
     )
-    _PERSISTENT_HISTORY_LOCK = threading.Lock()
-    PERSISTENT_HISTORY_LIMIT = 5
-    # Per-field cap for the on-disk history: prompt, response and reasoning.
-    HISTORY_TEXT_LIMIT = 20000
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -252,50 +250,10 @@ class OpenAICompatibleLoader:
             ])
             del history[:-self.MEMORY_LIMIT]
 
-    def _truncate_for_history(self, text: str) -> str:
-        if len(text) > self.HISTORY_TEXT_LIMIT:
-            return text[: self.HISTORY_TEXT_LIMIT] + "...[truncated]"
-        return text
-
-    def _save_persistent_turn(
-        self,
-        prompt: str,
-        response: str,
-    ) -> None:
-        """Keep the five newest prompt/response pairs on disk (the reasoning
-        trace is delivered via the reasoning output, not stored here)."""
+    def _save_persistent_turn(self, prompt, response, model="", usage=None, seconds=None):
         try:
-            with self._PERSISTENT_HISTORY_LOCK:
-                history_file = self._PERSISTENT_HISTORY_FILE
-
-                if history_file.exists():
-                    saved_history = json.loads(
-                        history_file.read_text(encoding="utf-8")
-                    )
-                    if not isinstance(saved_history, list):
-                        raise ValueError("History file must contain a JSON list.")
-                else:
-                    saved_history = []
-
-                saved_history.append({
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "prompt": self._truncate_for_history(prompt),
-                    "response": self._truncate_for_history(response),
-                })
-                saved_history = saved_history[-self.PERSISTENT_HISTORY_LIMIT:]
-
-                # Replacing a file on the same volume prevents a partially
-                # written history file if ComfyUI stops during the write.
-                temporary_file = history_file.with_name(
-                    f"{history_file.name}.tmp"
-                )
-                temporary_file.write_text(
-                    json.dumps(saved_history, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                temporary_file.replace(history_file)
-        except (OSError, TypeError, UnicodeError, ValueError) as error:
-            # A history-file problem must not discard a successful LLM result.
+            library.save(self._PERSISTENT_HISTORY_FILE, prompt, response, model, usage or {}, seconds)
+        except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as error:
             print(f"{self.TAG} Could not save prompt history: {error}")
 
     # ── Response helpers ─────────────────────────────────────────────
@@ -578,6 +536,7 @@ class OpenAICompatibleLoader:
             self._save_persistent_turn(
                 prompt=prompt,
                 response=response_content,
+                model=model, usage=usage, seconds=round(time.monotonic() - live.start, 3),
             )
 
             state = "done"

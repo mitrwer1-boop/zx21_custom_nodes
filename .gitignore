@@ -11,3 +11,4 @@ nodes/prompts/
 # optional local-only frozen adapter
 legacy/
 web/js/legacy_display_tokens.js
+nodes/*.sqlite3*

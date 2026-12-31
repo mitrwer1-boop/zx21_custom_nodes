@@ -58,6 +58,43 @@ def all_model_options() -> List[str]:
     return list(merged)
 
 
+def tokens(value):
+    if isinstance(value, list):
+        return {str(x).lower() for x in value}
+    return set()
+
+
+def describe(entries):
+    result = {}
+    for item in entries:
+        if isinstance(item, str):
+            item = {"id": item}
+        if not isinstance(item, dict):
+            continue
+        name = item.get("id") or item.get("name") or item.get("model")
+        if not isinstance(name, str) or not name:
+            continue
+        arch = item.get("architecture")
+        arch = arch if isinstance(arch, dict) else {}
+        features = item.get("capabilities")
+        flags = features if isinstance(features, dict) else {}
+        inputs = tokens(item.get("input_modalities")) | tokens(arch.get("input_modalities"))
+        tags = tokens(features) | tokens(item.get("supported_parameters")) | tokens(item.get("tags"))
+        provider = item.get("provider") or (name.split("/")[0] if "/" in name else item.get("owned_by"))
+        context = (item.get("context_length") or item.get("context_window")
+                   or item.get("contextLength") or item.get("max_context_length"))
+        result[name] = {
+            "provider": provider if isinstance(provider, str) else "",
+            "context": int(context) if str(context).isdigit() and len(str(context)) < 12 and str(context).isascii() else None,
+            "vision": bool("image" in inputs or "vision" in tags or flags.get("vision") is True
+                           or item.get("supportsVision") is True or item.get("supports_vision") is True or item.get("vision") is True),
+            "reasoning": bool(tags & {"reasoning", "reasoning_effort", "thinking"}
+                              or flags.get("reasoning") is True or item.get("reasoning") is True
+                              or item.get("supportsReasoning") is True or item.get("supports_reasoning") is True or name.endswith(":thinking")),
+        }
+    return result
+
+
 class LLMModelSelector:
     """Dropdown with the models the API server reports.
 
@@ -104,8 +141,8 @@ class LLMModelSelector:
     CATEGORY = "zx21/LLM"
 
     @staticmethod
-    def fetch_models(base_url: str, api_key: str) -> List[str]:
-        """Read <base_url>/models and return sorted, de-duplicated ids."""
+    def fetch_models(base_url: str, api_key: str) -> list:
+        """Read raw entries from <base_url>/models including optional metadata."""
         client = LLMClient(base_url.strip(), api_key.strip(), timeout=30)
         data = client.list_models()
 
@@ -115,16 +152,7 @@ class LLMModelSelector:
         elif isinstance(data, list):
             entries = data
 
-        ids: List[str] = []
-        for entry in entries:
-            if isinstance(entry, str):
-                ids.append(entry)
-            elif isinstance(entry, dict):
-                value = entry.get("id") or entry.get("name") or entry.get("model")
-                if isinstance(value, str) and value:
-                    ids.append(value)
-
-        return sorted(dict.fromkeys(ids))
+        return entries if isinstance(entries, list) else []
 
     def get_model(self, base_url: str, api_key: str, model: str) -> Tuple[str]:
         model = (model or "").strip()

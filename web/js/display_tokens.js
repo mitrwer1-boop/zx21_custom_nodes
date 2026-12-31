@@ -1,3 +1,4 @@
+import { openHistory } from "./library.js";
 import { app } from "../../../scripts/app.js";
 import { ComfyWidgets } from "../../../scripts/widgets.js";
 import { api } from "../../../scripts/api.js";
@@ -152,6 +153,15 @@ app.registerExtension({
     name: "zx21.displayText",
 
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
+        if (["OpenAICompatibleLoader", "PromptHistoryViewer"].includes(nodeData.name)) {
+            const menu = nodeType.prototype.getExtraMenuOptions;
+            nodeType.prototype.getExtraMenuOptions = function (_, options) {
+                const result = menu?.apply(this, arguments);
+                options.push({ content: "★ Prompt History…",
+                    callback: () => openHistory(this, refreshViewersIfAny) });
+                return result;
+            };
+        }
         if (nodeData.name === "OpenAICompatibleLoader") {
             // Draw token usage below the LLM node onto the canvas (short text).
             const onDrawForeground = nodeType.prototype.onDrawForeground;

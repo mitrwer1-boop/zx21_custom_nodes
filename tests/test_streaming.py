@@ -112,6 +112,7 @@ def run():
             assert result["result"] == ("JSON", ""), result
             assert "TTFT —" in result["ui"]["text"][0]
         assert "stream" not in received[-1]
+        path = path.with_suffix(".sqlite3")
         saved = path.read_bytes()
         count = len(received)
         assert "Incomplete" in generate("partial")["result"][0]

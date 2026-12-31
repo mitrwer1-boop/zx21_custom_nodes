@@ -1,3 +1,4 @@
+import { openModels } from "./library.js";
 import { app } from "../../../scripts/app.js";
 
 console.log("[zx21] model selector extension loaded");
@@ -72,13 +73,11 @@ async function refreshModels(node, force = false) {
         const payload = await fetchModels(baseUrl, apiKey, force);
         if (node._llm_models_request !== requestId) return;
         applyModels(node, payload);
-        console.log(
-            `${TAG} model selector: ${payload?.models?.length ?? 0} models from ${baseUrl}`,
-        );
+        return payload;
     } catch (err) {
         if (node._llm_models_request !== requestId) return;
         applyModels(node, { error: String(err?.message ?? err) });
-        console.warn(`${TAG} model selector fetch failed`, err);
+        return { error: err.message };
     }
 }
 
@@ -113,6 +112,9 @@ app.registerExtension({
         nodeType.prototype.getExtraMenuOptions = function (_, options) {
             const result = originalMenu?.apply(this, arguments);
             options.push({
+                content: "★ Browse models…",
+                callback: () => openModels(this, refreshModels),
+            }, {
                 content: "🔄 Refresh model list",
                 callback: () => refreshModels(this, true),
             });
@@ -155,3 +157,9 @@ app.registerExtension({
         }
     },
 });
+
+setInterval(() => {
+    for (const node of app.graph?._nodes ?? []) {
+        if (isSelector(node)) refreshModels(node);
+    }
+}, 86400000);

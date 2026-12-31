@@ -1,14 +1,9 @@
 """Viewer node for the persistent prompt history saved by the LLM adapter."""
 
-import json
-from pathlib import Path
-
 try:
-    from .openai_compatible import OpenAICompatibleLoader
+    from . import library
 except ImportError:
-    from openai_compatible import OpenAICompatibleLoader
-
-HISTORY_FILE = OpenAICompatibleLoader._PERSISTENT_HISTORY_FILE
+    import library
 
 # Dropdown labels; index 0 is always the newest entry on disk.
 ENTRY_OPTIONS = [
@@ -21,14 +16,7 @@ ENTRY_OPTIONS = [
 
 
 def _load_history():
-    try:
-        if HISTORY_FILE.exists():
-            data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return data
-    except (OSError, ValueError) as error:
-        print(f"[zx21] Could not read prompt history: {error}")
-    return []
+    return library.latest()
 
 
 class PromptHistoryViewer:
@@ -62,6 +50,10 @@ class PromptHistoryViewer:
         """Newest-first selection, clamped to the oldest available entry."""
         ordered_history = list(reversed(history))
         return ordered_history[min(index, len(ordered_history) - 1)]
+
+    @classmethod
+    def IS_CHANGED(cls, entry):
+        return float("nan")
 
     def view(self, entry: str) -> dict:
         history = _load_history()

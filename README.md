@@ -8,10 +8,33 @@ chat-completions output) but working with any OpenAI-compatible API.
 
 | Node | What it does |
 | --- | --- |
-| **LLM API Adapter** (`OpenAICompatibleLoader`) | Chat completion with two outputs: `response` + `reasoning`. Optional `image` input (ComfyUI IMAGE, up to 8 frames, auto-JPEG ≤1024px) for multimodal models. `thinking` sends `reasoning_effort`. Persistent prompt/response history (5 entries). |
+| **LLM API Adapter** (`OpenAICompatibleLoader`) | Chat completion with two outputs: `response` + `reasoning`. Optional `image` input (ComfyUI IMAGE, up to 8 frames, auto-JPEG ≤1024px) for multimodal models. `thinking` sends `reasoning_effort`. Persistent prompt/response history (up to 1,000 entries). |
 | **LLM Model Selector** (`LLMModelSelector`) | Dropdown filled from `<base_url>/models`. Output plugs into the adapter's `model` field (widgets and input sockets co-exist — no conversion needed). Right-click → «🔄 Refresh model list». |
 | **Prompt History Viewer** (`PromptHistoryViewer`) | Shows the saved prompt/response entries. |
 | **zx21 Text Output** (`ZX21TextOutput`) | Durable text display for any output: keeps its last value server-side and re-syncs on tab return, reconnect and page reload, so results are not lost when the browser tab was hidden while the prompt finished. |
+
+## v1.3
+
+- Right-click **LLM Model Selector → Browse models…** to search, filter by
+  provider, Vision or Reasoning, view context lengths and select favorites.
+  Capability filters depend on provider metadata. Favorites are local to
+  this browser and endpoint/account. Recent shows up to ten distinct models
+  from successful requests in history, filtered to the current catalog.
+- The SQLite catalog caches 32 endpoint/account combinations for 24 hours.
+  Open graphs check daily. Refresh model list forces a fetch. If a provider
+  is offline, the last saved list is used when available.
+- Right-click **LLM API Adapter** or **Prompt History Viewer → Prompt History…**.
+  Search prompts and answers, filter by dates and model, star entries, copy
+  either field, export individual TXT/JSON files, or delete entries. Restore
+  targets a chosen adapter with an editable prompt. It never queues a job.
+  The original five-position viewer still works.
+- The first database access imports the old JSON list once. The original
+  file is left intact for rollback, including entries later deleted from
+  SQLite. History is shared across workflows on this installation. Full prompts
+  and answers, model ID, duration and token counts are stored, without separate
+  reasoning traces. At 1,000 entries the oldest unstarred entry is discarded.
+  If every entry is starred, new entries cannot be kept until space is freed.
+- Run `python tests/test_library.py` for migration and retention checks.
 
 ## v1.2.1
 
@@ -45,7 +68,7 @@ response can still update the display until newer data actually arrives.
   and system prompt. Up to 128 sessions are retained with 40 messages each.
   Idle sessions expire after one hour on the next memory access. API clients
   must provide a nonzero workflow ID in `extra_pnginfo.workflow.id` for memory.
-  The separate five-entry prompt history remains shared.
+  The separate prompt history remains shared.
 - Model options use ordered deduplication across the 32 most recently used
   endpoint/account pairs. Refresh the selector to restore an evicted list.
 - Text Output syncs up to 256 nodes per request. Results appear in memory
@@ -92,11 +115,11 @@ drop the `.txt` files into `nodes/prompts/`.
 ## Notes
 
 - Vision requires a multimodal model (e.g. `deepseek/deepseek-v4.1-flash`).
-- History files (`nodes/openai_compatible_history.txt`) and the durable output
+- History and model cache (`nodes/openai_compatible_history.sqlite3`), original history (`nodes/openai_compatible_history.txt`) and the durable output
   store (`nodes/zx21_last_outputs.json`) are local only and git-ignored.
-- Server endpoints: `GET /zx21/history`, `GET /zx21/output`, `POST /zx21/outputs`, `POST /zx21/models`.
+- Server endpoints: `GET /zx21/history`, `GET/POST /zx21/library`, `GET /zx21/recent`, `GET /zx21/output`, `POST /zx21/outputs`, `POST /zx21/models`.
 - These `/zx21/*` endpoints have no authentication of their own (same as the
-  ComfyUI core API). Anyone who can reach the ComfyUI API can read the saved
+  ComfyUI core API). Anyone who can reach the ComfyUI API can modify history and read the saved
   prompt history and output text — do not expose ComfyUI to untrusted
   networks without a reverse proxy / auth in front.
 
