@@ -9,7 +9,7 @@ const NODE_TYPE = "ZX21TextOutput";
 const WIDGET_NAME = "text_preview";
 // Local endpoint; cheap, and makes the display self-healing even if the
 // WebSocket `executed` event was lost while the tab was hidden/asleep.
-const SYNC_INTERVAL_MS = 15000;
+const SYNC_INTERVAL_MS = 5000;
 
 function isTextOutput(node) {
     return node?.type === NODE_TYPE || node?.comfyClass === NODE_TYPE;
@@ -69,7 +69,7 @@ function setText(node, value) {
 }
 
 // Monotonic per-node sequence: a slow response must never overwrite a newer
-// live `executed` value (or a newer sync request).
+// live `executed` value or a newer applied result.
 function bumpSeq(node) {
     node._zx21_seq = (node._zx21_seq ?? 0) + 1;
     return node._zx21_seq;
@@ -88,24 +88,26 @@ function currentWorkflowId() {
 
 // Coalesce graph setup, focus and reconnect events in the same frame.
 const pending = new Set();
-let scheduled = false;
+let scheduled = null;
 
 function syncNode(node) {
     if (!isTextOutput(node) || node.id == null) return;
     pending.add(node);
-    if (scheduled) return;
-    scheduled = true;
-    setTimeout(() => {
-        scheduled = false;
-        const workflowId = currentWorkflowId();
-        const active = new Set(app.graph?._nodes ?? []);
-        const nodes = [...pending].filter(n => active.has(n));
-        pending.clear();
-        if (!workflowId) return;
-        for (let i = 0; i < nodes.length; i += 256) {
-            syncBatch(workflowId, nodes.slice(i, i + 256));
-        }
-    }, 30);
+    if (scheduled === null) scheduled = setTimeout(flushPending, 30);
+}
+
+function flushPending() {
+    if (scheduled !== null) clearTimeout(scheduled);
+    scheduled = null;
+    if (!pending.size) return;
+    const workflowId = currentWorkflowId();
+    const active = new Set(app.graph?._nodes ?? []);
+    const nodes = [...pending].filter(n => active.has(n));
+    pending.clear();
+    if (!workflowId) return;
+    for (let i = 0; i < nodes.length; i += 256) {
+        syncBatch(workflowId, nodes.slice(i, i + 256));
+    }
 }
 
 async function syncBatch(workflowId, nodes) {
@@ -125,9 +127,11 @@ async function syncBatch(workflowId, nodes) {
         const { outputs } = await res.json();
         if (workflowId !== currentWorkflowId()) return;
         for (const { node, id, seq } of targets) {
-            if (node._zx21_seq !== seq || String(node.id) !== id) continue;
+            // A retry still in flight must not suppress a useful earlier reply.
+            if (seq <= (node._zx21_applied ?? 0) || String(node.id) !== id) continue;
             const entry = outputs?.[id];
             if (typeof entry?.text !== "string") continue;
+            node._zx21_applied = seq;
             node._zx21_revision = entry.revision;
             setText(node, entry.text);
         }
@@ -140,13 +144,41 @@ function syncAll() {
     for (const node of app.graph?._nodes ?? []) syncNode(node);
 }
 
+let retries = [];
+let lastWake = -Infinity;
+
+function cancelRetries() {
+    for (const timer of retries) clearTimeout(timer);
+    retries = [];
+}
+
+function syncNow() {
+    if (document.hidden) return;
+    syncAll();
+    flushPending();
+}
+
+function wake() {
+    if (document.hidden) return;
+    const now = performance.now();
+    // Focus and visibilitychange often arrive together.
+    if (now - lastWake < 100) return;
+    lastWake = now;
+    cancelRetries();
+    syncNow();
+    retries = [300, 1000, 3000].map(ms => setTimeout(syncNow, ms));
+}
+
 document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) syncAll();
+    if (document.hidden) {
+        lastWake = -Infinity;
+        cancelRetries();
+    } else wake();
 });
-window.addEventListener("focus", syncAll);
-window.addEventListener("pageshow", syncAll);
+window.addEventListener("focus", wake);
+window.addEventListener("pageshow", wake);
 try {
-    api.addEventListener("reconnected", syncAll);
+    api.addEventListener("reconnected", syncNow);
 } catch (err) {
     console.warn(`${TAG} text output: could not hook socket reconnect`, err);
 }
@@ -173,7 +205,7 @@ app.registerExtension({
         const onExecuted = nodeType.prototype.onExecuted;
         nodeType.prototype.onExecuted = function (message) {
             onExecuted?.apply(this, arguments);
-            bumpSeq(this);
+            this._zx21_applied = bumpSeq(this);
             const text = Array.isArray(message?.text)
                 ? message.text[0]
                 : message?.text;

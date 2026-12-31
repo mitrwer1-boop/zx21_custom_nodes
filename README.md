@@ -13,6 +13,12 @@ chat-completions output) but working with any OpenAI-compatible API.
 | **Prompt History Viewer** (`PromptHistoryViewer`) | Shows the saved prompt/response entries. |
 | **zx21 Text Output** (`ZX21TextOutput`) | Durable text display for any output: keeps its last value server-side and re-syncs on tab return, reconnect and page reload, so results are not lost when the browser tab was hidden while the prompt finished. |
 
+## v1.2.1
+
+Text Output requests a fresh batch immediately on tab return, then checks
+again after 300 ms, 1 s and 3 s. Hidden tabs cancel the retries. A slower
+response can still update the display until newer data actually arrives.
+
 ## v1.2
 
 - **Streaming** is on by default. A temporary panel shows the latest 12,000
@@ -68,7 +74,7 @@ finishes, the `executed` event can be missed and display nodes (Display Any,
 Show Text, …) keep showing stale text until a cached re-run. **zx21 Text
 Output** stores its last value per workflow/node on the server (memory + a
 small JSON file) and the frontend re-syncs it on visibility change, window
-focus, socket reconnect, page load and periodically (every 15 s while the tab
+focus, socket reconnect, page load and periodically (every 5 s while the tab
 is visible; unchanged text is not retransmitted). It also shows the saved
 value after a page/server reload. Right-click → «🔄 Sync last output» forces a
 re-sync. Durable storage is scoped by workflow id; prompts submitted without a
